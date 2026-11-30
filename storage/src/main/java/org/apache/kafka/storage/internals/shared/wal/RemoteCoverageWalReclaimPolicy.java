@@ -16,12 +16,14 @@
  */
 package org.apache.kafka.storage.internals.shared.wal;
 
+import org.apache.kafka.storage.internals.shared.metadata.LocalRemoteObjectCheckpoint;
 import org.apache.kafka.storage.internals.shared.metadata.RemoteObjectIndex;
 import org.apache.kafka.storage.internals.shared.metadata.SharedObjectRange;
 import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
 
 import java.nio.ByteBuffer;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.zip.CRC32C;
 
 /**
@@ -34,10 +36,23 @@ import java.util.zip.CRC32C;
  * resurrect an older physical record. GROUP_COMMIT is framing owned by the WAL and must never be passed to this policy.</p>
  */
 public final class RemoteCoverageWalReclaimPolicy implements WalReclaimPolicy {
-    private final RemoteObjectIndex remoteIndex;
+    @FunctionalInterface
+    private interface RangeLookup {
+        Optional<RemoteObjectIndex.RangeReference> find(SharedPartitionId partition, long offset);
+    }
+
+    private final RangeLookup ranges;
 
     public RemoteCoverageWalReclaimPolicy(RemoteObjectIndex remoteIndex) {
-        this.remoteIndex = Objects.requireNonNull(remoteIndex, "remoteIndex");
+        this(Objects.requireNonNull(remoteIndex, "remoteIndex")::find);
+    }
+
+    public static RemoteCoverageWalReclaimPolicy fromCheckpoint(LocalRemoteObjectCheckpoint.Snapshot snapshot) {
+        return new RemoteCoverageWalReclaimPolicy(snapshot::find);
+    }
+
+    private RemoteCoverageWalReclaimPolicy(RangeLookup ranges) {
+        this.ranges = ranges;
     }
 
     @Override
@@ -62,7 +77,7 @@ public final class RemoteCoverageWalReclaimPolicy implements WalReclaimPolicy {
     }
 
     private boolean matchesRecordUnchecked(WalRecord record, ByteBuffer payload) {
-        var reference = remoteIndex.find(partition(record), record.firstOffset());
+        var reference = ranges.find(partition(record), record.firstOffset());
         if (reference.isEmpty()) return false;
         SharedObjectRange range = reference.get().range();
         if (!sameBatchShape(range, record.firstOffset(), record.lastOffset(), record.leaderEpoch(), payload.remaining()))
@@ -89,7 +104,7 @@ public final class RemoteCoverageWalReclaimPolicy implements WalReclaimPolicy {
     }
 
     boolean matches(DataIdentity expected) {
-        var reference = remoteIndex.find(expected.partition(), expected.firstOffset());
+        var reference = ranges.find(expected.partition(), expected.firstOffset());
         if (reference.isEmpty()) return false;
         SharedObjectRange range = reference.get().range();
         return sameBatchShape(range, expected.firstOffset(), expected.lastOffset(), expected.leaderEpoch(),

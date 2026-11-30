@@ -69,6 +69,7 @@ final class ParallelRingBlockWriter implements AutoCloseable {
     private int pending;
     private boolean forcing;
     private boolean closed;
+    private volatile Runnable scheduleBarrier;
 
     ParallelRingBlockWriter(WalIoBackend.Handle io, BlockRingAllocator allocator, long dataStart, long capacity,
                             int alignment, long high, long low, int writerCount, int maxPending) {
@@ -89,6 +90,44 @@ final class ParallelRingBlockWriter implements AutoCloseable {
         this.low = low;
         this.maxPending = maxPending;
         this.writers = Executors.newFixedThreadPool(writerCount);
+    }
+
+    /** Transfer force ownership before admitting any write to this writer. */
+    boolean transferBarrierOwnership(BlockRingCheckpoint checkpoint, Runnable schedule) {
+        if (!checkpoint.canShareBarrier(io)) return false;
+        synchronized (lock) {
+            if (closed || pending != 0 || scheduleBarrier != null) {
+                throw new IllegalStateException("Cannot transfer active WAL writer barriers");
+            }
+            scheduleBarrier = schedule;
+        }
+        return true;
+    }
+
+    boolean hasWrittenBlocks() {
+        synchronized (lock) {
+            return !awaitingForce.isEmpty();
+        }
+    }
+
+    void failUnforced(Throwable failure) {
+        finishForce(takeWrittenBlocks(), failure);
+    }
+
+    /**
+     * The checkpoint caller may already have written a new tail for older,
+     * independently forced data. This barrier also covers the detached data writes.
+     */
+    void forceWrittenOrCheckpoint() throws IOException {
+        forceCohort(takeWrittenBlocks());
+    }
+
+    private List<WrittenBlock> takeWrittenBlocks() {
+        synchronized (lock) {
+            var ready = awaitingForce;
+            awaitingForce = new ArrayList<>();
+            return ready;
+        }
     }
 
     /** Encoder transfers its buffer until this write finishes. */
@@ -248,12 +287,16 @@ final class ParallelRingBlockWriter implements AutoCloseable {
     }
 
     private void enqueueForForce(WrittenBlock block) {
+        Runnable schedule = scheduleBarrier;
         synchronized (lock) {
             awaitingForce.add(block);
-            if (forcing) return;
-            forcing = true;
+            if (schedule == null) {
+                if (forcing) return;
+                forcing = true;
+            }
         }
-        forceWrittenBlocks();
+        if (schedule == null) forceWrittenBlocks();
+        else schedule.run();
     }
 
     private void forceWrittenBlocks() {
@@ -264,25 +307,38 @@ final class ParallelRingBlockWriter implements AutoCloseable {
                     forcing = false;
                     return;
                 }
-                cohort = awaitingForce;
-                awaitingForce = new ArrayList<>();
+                cohort = takeWrittenBlocks();
             }
-            Throwable failure = null;
             try {
-                // A force covers only the writes completed before this cohort was taken.
-                io.force();
-                for (WrittenBlock block : cohort) allocator.dataForced(block.address());
-            } catch (Throwable t) {
-                allocator.fence();
-                failure = t;
+                forceCohort(cohort);
+            } catch (Throwable ignored) {
+                // The allocator is fenced and this cohort has failed. Drain any
+                // blocks whose writes were already running before that failure.
             }
-            synchronized (lock) {
-                pending -= cohort.size();
-            }
-            for (WrittenBlock block : cohort) {
-                if (failure == null) block.result().complete(block.address());
-                else block.result().completeExceptionally(failure);
-            }
+        }
+    }
+
+    private void forceCohort(List<WrittenBlock> cohort) throws IOException {
+        Throwable failure = null;
+        try {
+            io.force();
+            for (WrittenBlock block : cohort) allocator.dataForced(block.address());
+        } catch (Throwable error) {
+            allocator.fence();
+            failure = error;
+            throw error;
+        } finally {
+            finishForce(cohort, failure);
+        }
+    }
+
+    private void finishForce(List<WrittenBlock> cohort, Throwable failure) {
+        synchronized (lock) {
+            pending -= cohort.size();
+        }
+        for (WrittenBlock block : cohort) {
+            if (failure == null) block.result().complete(block.address());
+            else block.result().completeExceptionally(failure);
         }
     }
 

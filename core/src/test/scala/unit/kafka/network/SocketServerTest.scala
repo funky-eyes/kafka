@@ -231,8 +231,8 @@ class SocketServerTest {
     server.metrics.close()
   }
 
-  private def producerRequestBytes(apiVersion: Short = ApiKeys.PRODUCE.latestVersion, ack: Short = 0): Array[Byte] = {
-    val correlationId = -1
+  private def producerRequestBytes(apiVersion: Short = ApiKeys.PRODUCE.latestVersion, ack: Short = 0,
+                                   correlationId: Int = -1): Array[Byte] = {
     val clientId = ""
     val ackTimeoutMs = 10000
 
@@ -250,6 +250,57 @@ class SocketServerTest {
     val request = new ApiVersionsRequest.Builder().build(version)
     val header = new RequestHeader(ApiKeys.API_VERSIONS, request.version(), clientId, -1)
     Utils.toArray(request.serializeWithHeader(header))
+  }
+
+  @Test
+  def durableProducePipelinePreservesReplyOrderAndDrainsOtherApis(): Unit = {
+    val pipelineProps = new Properties
+    props.entrySet().asScala.foreach(entry => pipelineProps.put(entry.getKey, entry.getValue))
+    pipelineProps.setProperty("shared.storage.wal.experimental.produce.pipelining", "true")
+    val pipelineServer = new SocketServer(KafkaConfig.fromProps(pipelineProps), new Metrics, Time.SYSTEM,
+      credentialProvider, apiVersionManager)
+    try {
+      pipelineServer.enableRequestProcessing(Map.empty).get(1, TimeUnit.MINUTES)
+      val socket = connect(pipelineServer)
+      socket.setSoTimeout(3000)
+      val channel = pipelineServer.dataPlaneRequestChannel
+      val requests = new ArrayBuffer[RequestChannel.Request]
+      (0 until 6).foreach(i => sendRequest(socket, producerRequestBytes(ack = 1, correlationId = i)))
+      requests += receiveRequest(channel)
+      assertTrue(requests.head.allowProducePipelining)
+      assertNull(channel.receiveRequest(150L), "The socket stays muted until the first WAL reservation")
+      (1 until 5).foreach { i =>
+        channel.produceAdmitted(requests.last, () => true)
+        val request = receiveRequest(channel)
+        assertEquals(i, request.header.correlationId())
+        requests += request
+      }
+      channel.produceAdmitted(requests.last, () => true)
+      assertNull(channel.receiveRequest(150L), "Five outstanding requests consume the connection credit")
+      requests.drop(1).reverseIterator.foreach(processRequest(channel, _))
+      socket.setSoTimeout(150)
+      assertThrows(classOf[SocketTimeoutException], () => receiveResponse(socket))
+      socket.setSoTimeout(3000)
+      processRequest(channel, requests.head)
+      (0 until 5).foreach(i => assertEquals(i, RequestHeader.parse(ByteBuffer.wrap(receiveResponse(socket))).correlationId()))
+
+      val sixth = receiveRequest(channel)
+      assertEquals(5, sixth.header.correlationId())
+      sendRequest(socket, apiVersionRequestBytes("pipeline-drain", 0))
+      channel.produceAdmitted(sixth, () => true)
+      assertNull(channel.receiveRequest(150L), "A non-Produce frame waits for the earlier reply")
+      channel.startThrottling(sixth)
+      processRequest(channel, sixth)
+      assertEquals(5, RequestHeader.parse(ByteBuffer.wrap(receiveResponse(socket))).correlationId())
+      assertNull(channel.receiveRequest(150L), "The deferred request also waits for throttling to end")
+      channel.endThrottling(sixth)
+      val versions = receiveRequest(channel)
+      assertEquals(ApiKeys.API_VERSIONS, versions.header.apiKey())
+      assertFalse(versions.allowProducePipelining)
+      processRequestNoOpResponse(channel, versions)
+    } finally {
+      shutdownServerAndMetrics(pipelineServer)
+    }
   }
 
   @Test

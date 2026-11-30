@@ -16,11 +16,14 @@
  */
 package org.apache.kafka.storage.internals.shared.s3;
 
+import org.apache.kafka.common.utils.ByteBufferInputStream;
 import org.apache.kafka.storage.internals.shared.object.ObjectStore;
 
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
-import software.amazon.awssdk.core.ResponseBytes;
+import software.amazon.awssdk.core.exception.RetryableException;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.core.sync.ResponseTransformer;
+import software.amazon.awssdk.http.AbortableInputStream;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.retries.DefaultRetryStrategy;
@@ -39,11 +42,14 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -68,6 +74,7 @@ import java.util.function.Supplier;
  */
 public final class S3ObjectStore implements ObjectStore {
     static final int MIN_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
+    private static final int MAX_RANGE_PREALLOCATION_BYTES = 1024 * 1024;
     private static final long CLOSE_TIMEOUT_SECONDS = 30L;
 
     private final S3ObjectStoreConfig config;
@@ -151,16 +158,16 @@ public final class S3ObjectStore implements ObjectStore {
     private void putKnownSizeSource(long objectId, long objectSize, PartSource source) {
         try (source) {
             lifecycleGuard.requireSafeForUpload();
-            ByteBuffer first = nextPart(source);
+            UploadPart first = nextUploadPart(source);
             if (first == null) {
                 throw new IllegalArgumentException("Object part source must not be empty");
             }
-            if (first.remaining() > objectSize) {
+            if (first.size() > objectSize) {
                 throw new IllegalArgumentException("Object part source exceeded declared object size");
             }
-            if (first.remaining() == objectSize) {
+            if (first.size() == objectSize) {
                 requireEndOfSource(source);
-                putSingle(objectId, first);
+                putSingle(objectId, first.size(), first.requestBody());
                 return;
             }
             putKnownSizeMultipart(objectId, objectSize, first, source);
@@ -200,19 +207,54 @@ public final class S3ObjectStore implements ObjectStore {
     }
 
     private static void requireEndOfSource(PartSource source) throws IOException {
-        if (nextPart(source) != null) {
+        if (source.nextPartBuffers() != null) {
             throw new IllegalArgumentException("Object part source exceeded declared object size");
         }
     }
 
+    private static UploadPart nextUploadPart(PartSource source) throws IOException {
+        List<ByteBuffer> buffers = source.nextPartBuffers();
+        if (buffers == null) {
+            return null;
+        }
+        List<ByteBuffer> payloads = new ArrayList<>(buffers.size());
+        long size = 0;
+        for (ByteBuffer buffer : buffers) {
+            ByteBuffer payload = buffer.asReadOnlyBuffer();
+            if (!payload.hasRemaining()) {
+                throw new IllegalArgumentException("Object part source returned an empty buffer");
+            }
+            payloads.add(payload);
+            size = Math.addExact(size, payload.remaining());
+        }
+        if (size == 0) {
+            throw new IllegalArgumentException("Object part source returned an empty part");
+        }
+        return new UploadPart(payloads, size);
+    }
+
+    private record UploadPart(List<ByteBuffer> payloads, long size) {
+        private RequestBody requestBody() {
+            // The SDK can ask for a fresh stream for signing, checksums or retries.
+            // Each stream gets independent positions over the same immutable part.
+            return RequestBody.fromContentProvider(() -> new SequenceInputStream(Collections.enumeration(
+                payloads.stream().map(payload -> new ByteBufferInputStream(payload.duplicate())).toList()
+            )), size, "application/octet-stream");
+        }
+    }
+
     private void putSingle(long objectId, ByteBuffer payload) {
+        putSingle(objectId, payload.remaining(), RequestBody.fromByteBuffer(payload));
+    }
+
+    private void putSingle(long objectId, long size, RequestBody body) {
         client.putObject(
             PutObjectRequest.builder()
                 .bucket(config.bucket())
                 .key(config.objectKey(objectId))
-                .contentLength((long) payload.remaining())
+                .contentLength(size)
                 .build(),
-            RequestBody.fromByteBuffer(payload)
+            body
         );
     }
 
@@ -234,7 +276,7 @@ public final class S3ObjectStore implements ObjectStore {
     private void putKnownSizeMultipart(
         long objectId,
         long objectSize,
-        ByteBuffer first,
+        UploadPart first,
         PartSource source
     ) throws IOException {
         String key = config.objectKey(objectId);
@@ -242,26 +284,26 @@ public final class S3ObjectStore implements ObjectStore {
         List<CompletedPart> completed = new ArrayList<>();
         long emitted = 0L;
         int partNumber = 1;
-        ByteBuffer current = first;
+        UploadPart current = first;
         try {
             while (true) {
                 long remaining = objectSize - emitted;
-                if (current.remaining() > remaining) {
+                long currentBytes = current.size();
+                if (currentBytes > remaining) {
                     throw new IllegalArgumentException("Object part source exceeded declared object size");
                 }
-                boolean finalPart = current.remaining() == remaining;
-                if (!finalPart && current.remaining() < MIN_MULTIPART_PART_BYTES) {
+                boolean finalPart = currentBytes == remaining;
+                if (!finalPart && currentBytes < MIN_MULTIPART_PART_BYTES) {
                     throw new IllegalArgumentException(
                         "Non-final S3 multipart part must be at least " + MIN_MULTIPART_PART_BYTES + " bytes");
                 }
-                int currentBytes = current.remaining();
-                completed.add(uploadPart(key, uploadId, partNumber++, current));
+                completed.add(uploadPart(key, uploadId, partNumber++, currentBytes, current.requestBody()));
                 emitted = Math.addExact(emitted, currentBytes);
                 if (finalPart) {
                     requireEndOfSource(source);
                     break;
                 }
-                current = nextPart(source);
+                current = nextUploadPart(source);
                 if (current == null) {
                     throw new IllegalArgumentException(
                         "Object part source ended early: expected=" + objectSize + ", actual=" + emitted);
@@ -319,16 +361,19 @@ public final class S3ObjectStore implements ObjectStore {
     }
 
     private CompletedPart uploadPart(String key, String uploadId, int partNumber, ByteBuffer source) {
-        ByteBuffer payload = source.duplicate();
+        return uploadPart(key, uploadId, partNumber, source.remaining(), RequestBody.fromByteBuffer(source.duplicate()));
+    }
+
+    private CompletedPart uploadPart(String key, String uploadId, int partNumber, long size, RequestBody body) {
         String eTag = client.uploadPart(
             UploadPartRequest.builder()
                 .bucket(config.bucket())
                 .key(key)
                 .uploadId(uploadId)
                 .partNumber(partNumber)
-                .contentLength((long) payload.remaining())
+                .contentLength(size)
                 .build(),
-            RequestBody.fromByteBuffer(payload)
+            body
         ).eTag();
         return CompletedPart.builder().partNumber(partNumber).eTag(eTag).build();
     }
@@ -387,14 +432,14 @@ public final class S3ObjectStore implements ObjectStore {
         String range = "bytes=" + position + "-" + lastByte;
         return supplyAsync(() -> {
             try {
-                ResponseBytes<GetObjectResponse> response = client.getObjectAsBytes(
+                return client.getObject(
                     GetObjectRequest.builder()
                         .bucket(config.bucket())
                         .key(config.objectKey(objectId))
                         .range(range)
-                        .build()
+                        .build(),
+                    (response, input) -> readRangeResponse(length, response, input)
                 );
-                return response.asByteBuffer().asReadOnlyBuffer();
             } catch (S3Exception e) {
                 if (e.statusCode() == 404) {
                     // This is not normal Kafka retention. The shared metadata
@@ -405,6 +450,38 @@ public final class S3ObjectStore implements ObjectStore {
                 throw e;
             }
         });
+    }
+
+    @Override
+    public boolean ownsReadRanges() {
+        return true;
+    }
+
+    static ByteBuffer readRangeResponse(int length, GetObjectResponse response, AbortableInputStream input)
+        throws Exception {
+        if (length > MAX_RANGE_PREALLOCATION_BYTES || !Objects.equals(response.contentLength(), (long) length)) {
+            return ResponseTransformer.<GetObjectResponse>toBytes().transform(response, input).asByteBuffer();
+        }
+        // Each SDK attempt owns a new buffer. Consume the complete response so an incorrect
+        // Content-Length cannot turn a truncated or oversized range into a valid batch.
+        RangeBytes bytes = new RangeBytes(length);
+        try {
+            ResponseTransformer.toOutputStream(bytes).transform(response, input);
+            return bytes.readOnlyBuffer();
+        } catch (IOException e) {
+            // Match the SDK toBytes transformer's transport retry classification.
+            throw RetryableException.builder().message("Failed to read response.").cause(e).build();
+        }
+    }
+
+    private static final class RangeBytes extends ByteArrayOutputStream {
+        private RangeBytes(int length) {
+            super(length);
+        }
+
+        private ByteBuffer readOnlyBuffer() {
+            return ByteBuffer.wrap(count == buf.length ? buf : toByteArray()).asReadOnlyBuffer();
+        }
     }
 
     @Override

@@ -68,6 +68,7 @@ object RequestChannel extends Logging {
                 @volatile var buffer: ByteBuffer,
                 metrics: RequestChannelMetrics,
                 val envelope: Option[RequestChannel.Request] = None) extends BaseRequest {
+    private[kafka] var allowProducePipelining = false
     // These need to be volatile because the readers are in the network thread and the writers are in the request
     // handler threads or the purgatory threads
     @volatile var requestDequeueTimeNanos: Long = -1L
@@ -338,6 +339,8 @@ object RequestChannel extends Logging {
     override def toString: String =
       s"Response(type=EndThrottling, request=$request)"
   }
+
+  private[network] class ProduceAdmitted(request: Request, val quotasInactive: () => Boolean) extends Response(request)
 }
 
 class RequestChannel(val queueSize: Int,
@@ -416,6 +419,10 @@ class RequestChannel(val queueSize: Int,
     sendResponse(new EndThrottlingResponse(request))
   }
 
+  private[kafka] def produceAdmitted(request: RequestChannel.Request, quotasInactive: () => Boolean): Unit = {
+    sendResponse(new ProduceAdmitted(request, quotasInactive))
+  }
+
   /** Send a response back to the socket server to be sent over the network */
   private[network] def sendResponse(response: RequestChannel.Response): Unit = {
     if (isTraceEnabled) {
@@ -431,6 +438,8 @@ class RequestChannel(val queueSize: Int,
           s"Notifying channel throttling has started for client ${requestHeader.clientId} for ${requestHeader.apiKey}"
         case _: EndThrottlingResponse =>
           s"Notifying channel throttling has ended for client ${requestHeader.clientId} for ${requestHeader.apiKey}"
+        case _: ProduceAdmitted =>
+          s"Produce request for client ${requestHeader.clientId} reserved WAL space."
       }
       trace(message)
     }
@@ -447,7 +456,7 @@ class RequestChannel(val queueSize: Int,
         if (request.callbackRequestDequeueTimeNanos.isDefined && request.callbackRequestCompleteTimeNanos.isEmpty)
           request.callbackRequestCompleteTimeNanos = Some(time.nanoseconds())
       // For a given request, these may happen in addition to one in the previous section, skip updating the metrics
-      case _: StartThrottlingResponse | _: EndThrottlingResponse => ()
+      case _: StartThrottlingResponse | _: EndThrottlingResponse | _: ProduceAdmitted => ()
     }
 
     val processor = processors.get(response.processor)

@@ -54,6 +54,8 @@ public final class SharedStorageMetrics implements AutoCloseable {
         "WalLocalCacheMissCount",
         "WalLocalCacheEvictionCount",
         "WalLocalCacheBytes",
+        "WalUploadBufferHitCount",
+        "WalUploadWalBatchCount",
         "WalDurableAppendGroupCount",
         "WalDurableBytes",
         "WalDurabilityBarrierNanos",
@@ -108,6 +110,8 @@ public final class SharedStorageMetrics implements AutoCloseable {
         metricsGroup.newGauge("WalLocalCacheMissCount", engine::localCacheMissCount, tags);
         metricsGroup.newGauge("WalLocalCacheEvictionCount", engine::localCacheEvictionCount, tags);
         metricsGroup.newGauge("WalLocalCacheBytes", engine::localCacheBytes, tags);
+        metricsGroup.newGauge("WalUploadBufferHitCount", engine::uploadBufferHitCount, tags);
+        metricsGroup.newGauge("WalUploadWalBatchCount", engine::uploadWalBatchCount, tags);
         metricsGroup.newGauge(
             "WalDurabilityBatchCount",
             () -> engine.walDurabilityStats().durabilityBatchCount(),

@@ -18,11 +18,13 @@ package org.apache.kafka.storage.internals.shared.object;
 
 import org.apache.kafka.storage.internals.shared.metadata.RemoteObjectIndex;
 
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -38,6 +40,9 @@ import java.util.function.Supplier;
 final class StreamObjectDataBlockCache {
     private final long maxBytes;
     private final LinkedHashMap<Key, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
+    // Physical reads remain discoverable even if the LRU evicts their entry. A session
+    // may also pin its single speculative read until it closes and the transport settles.
+    private final Map<Key, Entry> inFlight = new HashMap<>();
     private long cachedBytes;
 
     StreamObjectDataBlockCache(long maxBytes) {
@@ -52,50 +57,121 @@ final class StreamObjectDataBlockCache {
         StreamObjectFormat.DataBlockIndexEntry block,
         Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> loader
     ) {
-        Objects.requireNonNull(reference, "reference");
-        Objects.requireNonNull(block, "block");
-        Objects.requireNonNull(loader, "loader");
-        if (maxBytes == 0 || block.blockLength() > maxBytes) {
-            return callerView(load(loader));
-        }
+        return get(reference, block, loader, null);
+    }
 
+    CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot> get(
+        RemoteObjectIndex.RangeReference reference,
+        StreamObjectFormat.DataBlockIndexEntry block,
+        Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> loader,
+        Function<Throwable, CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> retryPrefetch
+    ) {
         Key key = Key.from(reference, block);
-        Entry installed;
+        Entry entry;
+        boolean start = false;
         synchronized (this) {
-            Entry existing = entries.get(key);
-            if (existing != null) {
-                return callerView(existing.future());
+            entry = entries.get(key);
+            if (entry == null) {
+                entry = inFlight.get(key);
+                if (entry == null) {
+                    entry = new Entry(new CompletableFuture<>(), block.blockLength(), false);
+                    inFlight.put(key, entry);
+                    start = true;
+                }
+                if (entry.bytes() <= maxBytes) {
+                    entries.put(key, entry);
+                    cachedBytes += entry.bytes();
+                    evictIfNeeded();
+                }
             }
-            installed = new Entry(new CompletableFuture<>(), block.blockLength());
-            entries.put(key, installed);
-            cachedBytes = Math.addExact(cachedBytes, installed.bytes());
-            evictIfNeeded();
         }
+        if (start) {
+            startLoad(key, entry, loader);
+        }
+        if (entry.speculative() && retryPrefetch != null) {
+            return entry.future().exceptionallyCompose(retryPrefetch);
+        }
+        return callerView(entry.future());
+    }
 
-        Entry shared = installed;
-        shared.future().whenComplete((ignored, error) -> {
-            if (error != null) {
-                removeFailed(key, shared);
+    boolean canRetainReadAhead(int bytes) {
+        return bytes <= maxBytes;
+    }
+
+    /** Request-local prefetch remains joinable until its session releases it. */
+    Prefetch prefetch(
+        RemoteObjectIndex.RangeReference reference,
+        StreamObjectFormat.DataBlockIndexEntry block,
+        Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> loader
+    ) {
+        return prefetch(reference, block, loader, false);
+    }
+
+    Prefetch prefetch(RemoteObjectIndex.RangeReference reference, StreamObjectFormat.DataBlockIndexEntry block,
+                      Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> loader,
+                      boolean retainForNextFetch) {
+        Key key = Key.from(reference, block);
+        Entry entry;
+        synchronized (this) {
+            if ((retainForNextFetch && !canRetainReadAhead(block.blockLength())) ||
+                entries.containsKey(key) || inFlight.containsKey(key)) {
+                return null;
             }
-        });
-
-        CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot> loaded;
-        try {
-            loaded = Objects.requireNonNull(loader.get(), "loader returned null future");
-        } catch (Throwable error) {
-            shared.future().completeExceptionally(error);
-            return callerView(shared.future());
+            entry = new Entry(new CompletableFuture<>(), block.blockLength(), true);
+            inFlight.put(key, entry);
+            if (retainForNextFetch) {
+                entries.put(key, entry);
+                cachedBytes += entry.bytes();
+                evictIfNeeded();
+            }
         }
-        loaded.whenComplete((snapshot, error) -> {
-            if (error != null) {
-                shared.future().completeExceptionally(error);
-            } else if (snapshot == null) {
-                shared.future().completeExceptionally(new NullPointerException("loader returned null snapshot"));
+        startLoad(key, entry, loader);
+        return new Prefetch(key, entry);
+    }
+
+    private void startLoad(Key key, Entry entry,
+                           Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> loader) {
+        load(loader).whenComplete((snapshot, failure) -> {
+            Throwable error = failure;
+            if (snapshot == null && error == null) {
+                error = new NullPointerException("loader returned null snapshot");
+            }
+            synchronized (this) {
+                if (!entry.speculative() || error != null) {
+                    inFlight.remove(key, entry);
+                }
+                if (error != null && entries.remove(key, entry)) {
+                    cachedBytes -= entry.bytes();
+                }
+            }
+            // Remove failures before notifying waiters, which may immediately retry.
+            if (error == null) {
+                entry.future().complete(snapshot);
             } else {
-                shared.future().complete(snapshot);
+                entry.future().completeExceptionally(error);
             }
         });
-        return callerView(shared.future());
+    }
+
+    final class Prefetch {
+        private final Key key;
+        private final Entry entry;
+
+        private Prefetch(Key key, Entry entry) {
+            this.key = key;
+            this.entry = entry;
+        }
+
+        CompletableFuture<?> completion() {
+            return entry.future();
+        }
+
+        // The holder releases after outstanding I/O completes.
+        void release() {
+            synchronized (StreamObjectDataBlockCache.this) {
+                inFlight.remove(key, entry);
+            }
+        }
     }
 
     /** Keep callers' cancellation independent from the shared in-flight loader. */
@@ -126,14 +202,6 @@ final class StreamObjectDataBlockCache {
         }
     }
 
-    private synchronized void removeFailed(Key key, Entry expected) {
-        Entry current = entries.get(key);
-        if (current == expected) {
-            entries.remove(key);
-            cachedBytes -= expected.bytes();
-        }
-    }
-
     private void evictIfNeeded() {
         while (cachedBytes > maxBytes) {
             Iterator<Map.Entry<Key, Entry>> iterator = entries.entrySet().iterator();
@@ -145,7 +213,8 @@ final class StreamObjectDataBlockCache {
 
     private record Entry(
         CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot> future,
-        int bytes
+        int bytes,
+        boolean speculative
     ) {
         private Entry {
             Objects.requireNonNull(future, "future");

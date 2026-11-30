@@ -204,6 +204,33 @@ class StreamObjectDataBlockCacheTest {
     }
 
     @Test
+    void lruEvictionKeepsPendingReadsDiscoverable() throws Exception {
+        StreamObjectDataBlockCache cache = new StreamObjectDataBlockCache(80);
+        var ref = reference(8);
+        var first = block(16, 80, 201);
+        var next = block(96, 80, 202);
+        var firstIo = new CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>();
+        var nextIo = new CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>();
+        AtomicInteger duplicateLoads = new AtomicInteger();
+
+        var firstRead = cache.get(ref, first, () -> firstIo);
+        var prefetch = cache.prefetch(ref, next, () -> nextIo);
+        var nextRead = cache.get(ref, next, () -> completedLoad(duplicateLoads));
+        var firstAgain = cache.get(ref, first, () -> completedLoad(duplicateLoads));
+        var nextAgain = cache.get(ref, next, () -> completedLoad(duplicateLoads));
+        assertFalse(firstAgain.isDone());
+        assertFalse(nextAgain.isDone());
+        assertEquals(80, cache.cachedBytes());
+        assertEquals(0, duplicateLoads.get());
+
+        firstIo.complete(snapshot());
+        nextIo.complete(snapshot());
+        assertSame(firstRead.get(10, TimeUnit.SECONDS), firstAgain.get(10, TimeUnit.SECONDS));
+        assertSame(nextRead.get(10, TimeUnit.SECONDS), nextAgain.get(10, TimeUnit.SECONDS));
+        prefetch.release();
+    }
+
+    @Test
     void shouldAllowDisablingDataBlockCache() throws Exception {
         StreamObjectDataBlockCache cache = new StreamObjectDataBlockCache(0);
         RemoteObjectIndex.RangeReference reference = reference(3);

@@ -119,11 +119,28 @@ public interface ObjectStore extends AutoCloseable {
 
     CompletableFuture<ByteBuffer> rangeRead(long objectId, long position, int length);
 
+    /**
+     * Whether successful range reads return immutable buffers whose backing storage is exactly their remaining bytes.
+     * This lets a Fetch retain slices while accounting for the complete underlying range.
+     */
+    default boolean ownsReadRanges() {
+        return false;
+    }
+
     CompletableFuture<Void> delete(long objectId);
 
     /** Pull-based ordered object byte source. {@code null} marks end-of-object. */
     interface PartSource extends AutoCloseable {
         ByteBuffer nextPart() throws IOException;
+
+        /**
+         * Returns one part as ordered, nonempty byte ranges, or {@code null} at end-of-object.
+         * The bytes are immutable and may be read repeatedly while uploading that part.
+         */
+        default List<ByteBuffer> nextPartBuffers() throws IOException {
+            ByteBuffer part = nextPart();
+            return part == null ? null : List.of(part);
+        }
 
         @Override
         default void close() {

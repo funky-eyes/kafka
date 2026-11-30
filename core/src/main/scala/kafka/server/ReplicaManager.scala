@@ -672,18 +672,33 @@ class ReplicaManager(val config: KafkaConfig,
                     requestLocal: RequestLocal = RequestLocal.noCaching,
                     verificationGuards: Map[TopicPartition, VerificationGuard] = Map.empty,
                     transactionVersion: Short = TransactionVersion.TV_UNKNOWN): Unit = {
+    appendRecordsWithAdmission(timeout, requiredAcks, internalTopicsAllowed, origin, entriesPerPartition,
+      responseCallback, recordValidationStatsCallback, requestLocal, verificationGuards, transactionVersion, None)
+  }
+
+  private def appendRecordsWithAdmission(timeout: Long,
+                                         requiredAcks: Short,
+                                         internalTopicsAllowed: Boolean,
+                                         origin: AppendOrigin,
+                                         entriesPerPartition: Map[TopicIdPartition, MemoryRecords],
+                                         responseCallback: util.Map[TopicIdPartition, PartitionResponse] => Unit,
+                                         recordValidationStatsCallback: Map[TopicIdPartition, RecordValidationStats] => Unit,
+                                         requestLocal: RequestLocal,
+                                         verificationGuards: Map[TopicPartition, VerificationGuard],
+                                         transactionVersion: Short,
+                                         onWalAdmission: Option[() => Unit]): Unit = {
     if (!isValidRequiredAcks(requiredAcks)) {
       sendInvalidRequiredAcksResponse(entriesPerPartition, responseCallback)
       return
     }
 
     if (KafkaRequestHandler.isRequestThread && tryAppendMultipleSharedPartitionsAsync(requiredAcks, internalTopicsAllowed, origin, entriesPerPartition,
-      responseCallback, recordValidationStatsCallback, requestLocal, verificationGuards, transactionVersion)) {
+      responseCallback, recordValidationStatsCallback, requestLocal, verificationGuards, transactionVersion, onWalAdmission)) {
       return
     }
 
     if (tryAppendSingleSharedPartitionAsync(requiredAcks, internalTopicsAllowed, origin, entriesPerPartition,
-      responseCallback, recordValidationStatsCallback, requestLocal, verificationGuards, transactionVersion)) {
+      responseCallback, recordValidationStatsCallback, requestLocal, verificationGuards, transactionVersion, onWalAdmission)) {
       return
     }
 
@@ -724,7 +739,8 @@ class ReplicaManager(val config: KafkaConfig,
     statsCallback: Map[TopicIdPartition, RecordValidationStats] => Unit,
     requestLocal: RequestLocal,
     guards: Map[TopicPartition, VerificationGuard],
-    transactionVersion: Short
+    transactionVersion: Short,
+    onWalAdmission: Option[() => Unit] = None
   ): Boolean = {
     if (requiredAcks != 1 || origin != AppendOrigin.CLIENT || entries.size < 2 ||
       !storageExtensionContext.exists(context =>
@@ -786,6 +802,13 @@ class ReplicaManager(val config: KafkaConfig,
     val waits = submitted.collect { case (_, _, Right(pending)) =>
       pending.completion.handle[Unit]((_: LogAppendInfo, _: Throwable) => ())
     }
+    if (!earlyAck && onWalAdmission.isDefined) {
+      val admissions = submitted.collect { case (_, _, Right(pending)) => pending.admission }
+      if (admissions.size == submitted.size) {
+        val notify = onWalAdmission.get
+        CompletableFuture.allOf(admissions: _*).thenRun(() => notify())
+      }
+    }
     val callback = KafkaRequestHandler.wrapAsyncCallback[Unit]({ (_, _) =>
       val results = submitted.map { case (topic, bytes, result) =>
         val completed = result match {
@@ -838,7 +861,8 @@ class ReplicaManager(val config: KafkaConfig,
     statsCallback: Map[TopicIdPartition, RecordValidationStats] => Unit,
     requestLocal: RequestLocal,
     guards: Map[TopicPartition, VerificationGuard],
-    transactionVersion: Short
+    transactionVersion: Short,
+    onWalAdmission: Option[() => Unit]
   ): Boolean = {
     if (requiredAcks != 1 || origin != AppendOrigin.CLIENT || entries.size != 1 ||
       !KafkaRequestHandler.isRequestThread || !storageExtensionContext.exists(context =>
@@ -877,6 +901,7 @@ class ReplicaManager(val config: KafkaConfig,
     val pending = attempt.toOption.get
     if (pending.isEmpty) return false
     val append = pending.get
+    if (!earlyAck) onWalAdmission.foreach(notify => append.admission.thenRun(() => notify()))
     // The response can precede WAL completion only in the explicit early-ACK
     // mode. Completion still advances the confirmed leader end and wakes
     // follower fetches / delayed operations on a scheduler thread.
@@ -1014,6 +1039,20 @@ class ReplicaManager(val config: KafkaConfig,
                           recordValidationStatsCallback: Map[TopicIdPartition, RecordValidationStats] => Unit = _ => (),
                           requestLocal: RequestLocal = RequestLocal.noCaching,
                           transactionSupportedOperation: TransactionSupportedOperation): Unit = {
+    handleProduceAppendWithAdmission(timeout, requiredAcks, internalTopicsAllowed, transactionalId, entriesPerPartition,
+      responseCallback, recordValidationStatsCallback, requestLocal, transactionSupportedOperation, None)
+  }
+
+  private[server] def handleProduceAppendWithAdmission(timeout: Long,
+                                                       requiredAcks: Short,
+                                                       internalTopicsAllowed: Boolean,
+                                                       transactionalId: String,
+                                                       entriesPerPartition: Map[TopicIdPartition, MemoryRecords],
+                                                       responseCallback: Map[TopicIdPartition, PartitionResponse] => Unit,
+                                                       recordValidationStatsCallback: Map[TopicIdPartition, RecordValidationStats] => Unit,
+                                                       requestLocal: RequestLocal,
+                                                       transactionSupportedOperation: TransactionSupportedOperation,
+                                                       onWalAdmission: Option[() => Unit]): Unit = {
 
     val transactionalProducerInfo = mutable.HashSet[(Long, Short)]()
     val topicPartitionBatchInfo = mutable.Map[TopicPartition, Int]()
@@ -1075,7 +1114,7 @@ class ReplicaManager(val config: KafkaConfig,
         responseCallback(preAppendPartitionResponses ++ responses.asScala)
       }
 
-      appendRecords(
+      appendRecordsWithAdmission(
         timeout = timeout,
         requiredAcks = requiredAcks,
         internalTopicsAllowed = internalTopicsAllowed,
@@ -1084,7 +1123,9 @@ class ReplicaManager(val config: KafkaConfig,
         responseCallback = newResponseCallback,
         recordValidationStatsCallback = recordValidationStatsCallback,
         requestLocal = newRequestLocal,
-        verificationGuards = verificationGuards
+        verificationGuards = verificationGuards,
+        transactionVersion = TransactionVersion.TV_UNKNOWN,
+        onWalAdmission = onWalAdmission
       )
     }
 

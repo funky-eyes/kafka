@@ -83,7 +83,8 @@ object Partition {
   final case class PendingLeaderAppend(completion: CompletableFuture[LogAppendInfo],
                                        finish: LogAppendInfo => LogAppendInfo,
                                        confirmation: Option[CompletableFuture[LogAppendInfo]],
-                                       failAfterAdmission: Throwable => Unit)
+                                       failAfterAdmission: Throwable => Unit,
+                                       admission: CompletableFuture[LogAppendInfo])
   // Changing the package or class name may cause incompatibility with existing code and metrics configuration
   private val metricsPackage = "kafka.cluster"
   private val metricsClassName = "Partition"
@@ -1319,7 +1320,7 @@ class Partition(val topicPartition: TopicPartition,
                 s"Shared WAL failed after admitting append for $topicPartition", ioFailure)
             }
             Some(Partition.PendingLeaderAppend(completion, finish,
-              if (earlyAck) Some(confirmation) else None, failAfterAdmission))
+              if (earlyAck) Some(confirmation) else None, failAfterAdmission, submitted.admitted()))
           case _ => None
         }
       }

@@ -108,6 +108,12 @@ final class AlignedWalBlockCodec {
         return decode(bytes, expectedOffset, incarnationHigh, incarnationLow, alignment, true);
     }
 
+    /** Borrow only while selecting records; selected DATA payloads must be copied before returning. */
+    static DecodedBlock decodeForReadSelection(ByteBuffer bytes, long expectedOffset, long incarnationHigh,
+                                               long incarnationLow, int alignment) throws IOException {
+        return decode(bytes, expectedOffset, incarnationHigh, incarnationLow, alignment, true);
+    }
+
     private static DecodedBlock decode(ByteBuffer bytes, long expectedOffset, long incarnationHigh,
                                        long incarnationLow, int alignment, boolean borrowBodies) throws IOException {
         checkAlignment(alignment);

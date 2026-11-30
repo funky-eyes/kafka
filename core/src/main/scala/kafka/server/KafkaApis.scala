@@ -396,7 +396,8 @@ class KafkaApis(val requestChannel: RequestChannel,
   def handleProduceRequest(request: RequestChannel.Request, requestLocal: RequestLocal): Unit = {
     val produceRequest = request.body[ProduceRequest]
 
-    if (RequestUtils.hasTransactionalRecords(produceRequest)) {
+    val hasTransactionalRecords = RequestUtils.hasTransactionalRecords(produceRequest)
+    if (hasTransactionalRecords) {
       val isAuthorizedTransactional = produceRequest.transactionalId != null &&
         authHelper.authorize(request.context, WRITE, TRANSACTIONAL_ID, produceRequest.transactionalId)
       if (!isAuthorizedTransactional) {
@@ -539,23 +540,28 @@ class KafkaApis(val requestChannel: RequestChannel,
     else {
       val internalTopicsAllowed = request.header.clientId == "__admin_client"
       val transactionSupportedOperation = AddPartitionsToTxnManager.produceRequestVersionToTransactionSupportedOperation(request.header.apiVersion())
-      // call the replica manager to append messages to the replicas
-      replicaManager.handleProduceAppend(
-        timeout = produceRequest.timeout.toLong,
-        requiredAcks = produceRequest.acks,
-        internalTopicsAllowed = internalTopicsAllowed,
-        transactionalId = produceRequest.transactionalId,
-        entriesPerPartition = authorizedRequestInfo,
-        responseCallback = sendResponseCallback,
-        recordValidationStatsCallback = processingStatsCallback,
-        requestLocal = requestLocal,
-        transactionSupportedOperation = transactionSupportedOperation)
+      val admission = if (request.allowProducePipelining && !hasTransactionalRecords &&
+        unauthorizedTopicResponses.isEmpty && nonExistingTopicResponses.isEmpty && invalidRequestResponses.isEmpty &&
+        produceQuotasInactive()) {
+        Some(() => requestChannel.produceAdmitted(request, produceQuotasInactive))
+      } else None
+      if (admission.isDefined) {
+        replicaManager.handleProduceAppendWithAdmission(
+          produceRequest.timeout.toLong, produceRequest.acks, internalTopicsAllowed, produceRequest.transactionalId,
+          authorizedRequestInfo, sendResponseCallback, processingStatsCallback, requestLocal, transactionSupportedOperation, admission)
+      } else {
+        replicaManager.handleProduceAppend(
+          produceRequest.timeout.toLong, produceRequest.acks, internalTopicsAllowed, produceRequest.transactionalId,
+          authorizedRequestInfo, sendResponseCallback, processingStatsCallback, requestLocal, transactionSupportedOperation)
+      }
 
       // if the request is put into the purgatory, it will have a held reference and hence cannot be garbage collected;
       // hence we clear its data here in order to let GC reclaim its memory since it is already appended to log
       produceRequest.clearPartitionRecords()
     }
   }
+
+  private val produceQuotasInactive: () => Boolean = () => !quotas.produce.quotasEnabled() && !quotas.request.quotasEnabled()
 
   /**
    * Handle a fetch request

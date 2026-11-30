@@ -25,6 +25,9 @@ import org.apache.kafka.storage.internals.shared.metadata.OffsetRange;
 import org.apache.kafka.storage.internals.shared.metadata.SharedObjectMetadata;
 import org.apache.kafka.storage.internals.shared.metadata.SharedObjectRange;
 import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
+import org.apache.kafka.storage.internals.shared.object.SharedObjectPacker;
+import org.apache.kafka.storage.internals.shared.wal.CoordinatedRingWalAdapter;
+import org.apache.kafka.storage.internals.shared.wal.FileChannelWalIoBackend;
 import org.apache.kafka.storage.internals.shared.wal.FileSharedWal;
 import org.apache.kafka.storage.internals.shared.wal.SharedWal;
 import org.apache.kafka.storage.internals.shared.wal.WalAppendResult;
@@ -259,6 +262,25 @@ class SharedStorageEngineTest {
     }
 
     @Test
+    void uploadCandidateCursorKeepsGapsAndBatchesCrossingRemoteCoverage() throws Exception {
+        try (SharedStorageEngine engine = engine("upload-candidate-coverage-seek")) {
+            for (int offset = 100; offset < 170; offset += 10) {
+                append(engine, offset, offset + 9, offset);
+            }
+            engine.commitRemoteObject(object(10, 100, 125, 111));
+            engine.commitRemoteObject(object(11, 140, 160, 222));
+
+            assertEquals(List.of(new OffsetRange(120, 130), new OffsetRange(130, 140)),
+                engine.uploadCandidates(PARTITION, 105, 165).stream()
+                    .map(SharedStorageEngine.UploadCandidate::offsets).toList());
+            assertEquals(List.of(new OffsetRange(120, 130), new OffsetRange(130, 140), new OffsetRange(160, 170)),
+                engine.uploadCandidates(PARTITION, 105, 170).stream()
+                    .map(SharedStorageEngine.UploadCandidate::offsets).toList());
+            assertTrue(engine.uploadCandidates(PARTITION, 145, 160).isEmpty());
+        }
+    }
+
+    @Test
     void committedRemoteObjectsShouldCheckpointOffCallbackAndRestoreBeforeWalReplay() throws Exception {
         Path directory = tempDir.resolve("remote-checkpoint-engine");
         SharedObjectMetadata first = object(10, 100, 110, 111);
@@ -372,6 +394,82 @@ class SharedStorageEngineTest {
             engine.commitRemoteObject(object(10, 100, 110, 111));
             assertEquals(0, engine.checkpointCommittedRemoteObjects());
             assertTrue(engine.remoteIndex().coverage(PARTITION).covers(new OffsetRange(100, 110)));
+        }
+    }
+
+    @Test
+    void streamingUploadSharesConfirmedBodiesAndReadsOnlyEvictedBatchesFromWal() throws Exception {
+        Path path = tempDir.resolve("upload-buffer");
+        var backend = new ReadMutationWal(new FileSharedWal(path, 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(backend, null, 0, 193)) {
+            CompletableFuture<Void> confirmation = new CompletableFuture<>();
+            backend.nextAppendGate = confirmation;
+            var first = engine.appendOwnedBatchGroup(PARTITION, List.of(
+                new SharedStorageEngine.OwnedDataBatch(3, 100, 109, ByteBuffer.wrap(new byte[]{1}))));
+            assertTrue(engine.uploadCandidates(PARTITION, 100, 110).isEmpty());
+            assertEquals(0, engine.localCacheBytes());
+            confirmation.complete(null);
+            first.get(10, TimeUnit.SECONDS);
+            var packer = new SharedObjectPacker();
+            var selected = engine.uploadCandidates(PARTITION, 100, 110);
+
+            packer.pack(200, selected, engine);
+            assertSame(backend.lastAppended.get(0), engine.readLocal(PARTITION, 100).orElseThrow());
+            assertEquals(0, backend.reads);
+            assertEquals(1, engine.uploadBufferHitCount());
+
+            backend.failCachedRead = true;
+            assertThrows(IOException.class, () -> packer.pack(201, selected, engine));
+            backend.failCachedRead = false;
+            engine.appendOwnedBatchGroup(PARTITION, List.of(
+                new SharedStorageEngine.OwnedDataBatch(3, 110, 119, ByteBuffer.wrap(new byte[]{2}))))
+                .get(10, TimeUnit.SECONDS);
+            assertEquals(193, engine.localCacheBytes());
+            var both = engine.uploadCandidates(PARTITION, 100, 120);
+            var bodies = engine.readUploadBlock(both);
+            assertEquals(1, bodies.get(0).payload().get());
+            assertEquals(2, bodies.get(1).payload().get());
+            packer.pack(202, both, engine);
+            assertEquals(2, backend.reads, "cold upload misses do not reenter the confirmed buffer");
+            assertEquals(3, engine.uploadBufferHitCount());
+            assertEquals(2, engine.uploadWalBatchCount());
+
+            engine.truncate(PARTITION, 4, 110).get(10, TimeUnit.SECONDS);
+            assertThrows(WalCorruptionException.class, () -> engine.readUploadBlock(both));
+        }
+        var recovery = new ReadMutationWal(new FileSharedWal(path, 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(recovery, null, 0, 193)) {
+            assertEquals(0, engine.localCacheBytes(), "durable records recovered from disk start cold");
+            var selected = engine.uploadCandidates(PARTITION, 100, 110);
+            assertEquals(1, engine.readUploadBlock(selected).get(0).payload().get());
+            assertEquals(1, engine.uploadWalBatchCount());
+        }
+    }
+
+    @Test
+    void durableRingHeadReleasesOnlyTheReclaimedConfirmedBodies() throws Exception {
+        Path path = tempDir.resolve("upload-buffer-ring");
+        var checkpoint = new LocalRemoteObjectCheckpoint(tempDir.resolve("upload-buffer-remote"));
+        try (var backend = new FileChannelWalIoBackend();
+             var engine = new SharedStorageEngine(CoordinatedRingWalAdapter.createWithBankedCheckpoints(
+                 path, backend, 16 * 4096L, 4096, 0, 16, 16 * 4096L), checkpoint)) {
+            for (int offset = 0; offset < 2; offset++) {
+                engine.appendOwnedBatchGroup(PARTITION, List.of(
+                    new SharedStorageEngine.OwnedDataBatch(3, offset, offset, ByteBuffer.wrap(new byte[]{(byte) offset}))))
+                    .get(10, TimeUnit.SECONDS);
+            }
+            var first = engine.uploadCandidates(PARTITION, 0, 1);
+            var packed = new SharedObjectPacker().pack(204, first, engine);
+            assertEquals(386, engine.localCacheBytes());
+            engine.commitRemoteObject(packed.metadata());
+            assertTrue(engine.reclaimCheckpointedWal() > 0);
+            assertEquals(193, engine.localCacheBytes());
+            assertThrows(WalCorruptionException.class, () -> engine.readUploadBlock(first));
+
+            var second = engine.uploadCandidates(PARTITION, 1, 2);
+            assertEquals(1, engine.readUploadBlock(second).get(0).payload().get());
+            assertEquals(2, engine.uploadBufferHitCount());
+            assertEquals(0, engine.uploadWalBatchCount());
         }
     }
 
@@ -599,6 +697,11 @@ class SharedStorageEngineTest {
             CompletableFuture<Void> gate = nextAppendGate;
             nextAppendGate = null;
             return gate == null ? result : result.thenCombine(gate, (locations, ignored) -> locations);
+        }
+
+        @Override
+        public boolean supportsCachedRead() {
+            return delegate.supportsCachedRead();
         }
 
         @Override

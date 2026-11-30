@@ -65,29 +65,46 @@ public final class LocalRemoteObjectCheckpoint {
 
     private final Path directory;
     private final Path checkpoint;
-    private volatile Map<SharedPartitionId, NavigableMap<Long, RemoteObjectIndex.RangeReference>> byPartition;
+    private volatile Snapshot snapshot;
 
     public LocalRemoteObjectCheckpoint(Path directory) throws IOException {
         this.directory = Objects.requireNonNull(directory, "directory");
         Files.createDirectories(directory);
         this.checkpoint = directory.resolve(FILE_NAME);
-        this.byPartition = immutable(load());
+        this.snapshot = new Snapshot(load());
+    }
+
+    /** Pins the immutable range map published after the last successful checkpoint durability barrier. */
+    public Snapshot snapshot() {
+        return snapshot;
     }
 
     public Optional<RemoteObjectIndex.RangeReference> find(SharedPartitionId partition, long offset) {
-        Objects.requireNonNull(partition, "partition");
-        NavigableMap<Long, RemoteObjectIndex.RangeReference> ranges = byPartition.get(partition);
-        if (ranges == null) {
-            return Optional.empty();
+        return snapshot.find(partition, offset);
+    }
+
+    public static final class Snapshot {
+        private final Map<SharedPartitionId, NavigableMap<Long, RemoteObjectIndex.RangeReference>> byPartition;
+
+        private Snapshot(Map<SharedPartitionId, NavigableMap<Long, RemoteObjectIndex.RangeReference>> ranges) {
+            this.byPartition = immutable(ranges);
         }
-        Map.Entry<Long, RemoteObjectIndex.RangeReference> floor = ranges.floorEntry(offset);
-        if (floor == null) {
-            return Optional.empty();
+
+        public Optional<RemoteObjectIndex.RangeReference> find(SharedPartitionId partition, long offset) {
+            Objects.requireNonNull(partition, "partition");
+            NavigableMap<Long, RemoteObjectIndex.RangeReference> ranges = byPartition.get(partition);
+            if (ranges == null) {
+                return Optional.empty();
+            }
+            Map.Entry<Long, RemoteObjectIndex.RangeReference> floor = ranges.floorEntry(offset);
+            if (floor == null) {
+                return Optional.empty();
+            }
+            OffsetRange offsets = floor.getValue().range().offsets();
+            return offsets.startOffset() <= offset && offset < offsets.endOffset()
+                ? Optional.of(floor.getValue())
+                : Optional.empty();
         }
-        OffsetRange offsets = floor.getValue().range().offsets();
-        return offsets.startOffset() <= offset && offset < offsets.endOffset()
-            ? Optional.of(floor.getValue())
-            : Optional.empty();
     }
 
     public List<RemoteObjectIndex.RangeReference> ranges(
@@ -99,7 +116,7 @@ public final class LocalRemoteObjectCheckpoint {
         if (startOffset < 0 || endOffsetExclusive < startOffset) {
             throw new IllegalArgumentException("invalid offset range");
         }
-        NavigableMap<Long, RemoteObjectIndex.RangeReference> ranges = byPartition.get(partition);
+        NavigableMap<Long, RemoteObjectIndex.RangeReference> ranges = snapshot.byPartition.get(partition);
         if (ranges == null || startOffset == endOffsetExclusive) {
             return List.of();
         }
@@ -121,7 +138,7 @@ public final class LocalRemoteObjectCheckpoint {
     }
 
     public List<RemoteObjectIndex.RangeReference> references() {
-        return flatten(byPartition);
+        return flatten(snapshot.byPartition);
     }
 
     /**
@@ -180,8 +197,7 @@ public final class LocalRemoteObjectCheckpoint {
         Objects.requireNonNull(lookup, "lookup");
         Map<Long, SharedObjectMetadata> objects = new HashMap<>();
         Map<Long, Set<SharedObjectRange>> indexedRanges = new HashMap<>();
-        Map<SharedPartitionId, NavigableMap<Long, RemoteObjectIndex.RangeReference>> snapshot = byPartition;
-        for (NavigableMap<Long, RemoteObjectIndex.RangeReference> ranges : snapshot.values()) {
+        for (NavigableMap<Long, RemoteObjectIndex.RangeReference> ranges : snapshot.byPartition.values()) {
             for (RemoteObjectIndex.RangeReference reference : ranges.values()) {
                 long objectId = reference.objectId();
                 if (!objects.containsKey(objectId)) {
@@ -239,12 +255,12 @@ public final class LocalRemoteObjectCheckpoint {
         if (objects.isEmpty()) {
             return;
         }
-        Map<SharedPartitionId, NavigableMap<Long, RemoteObjectIndex.RangeReference>> staged = mutableCopy(byPartition);
+        Map<SharedPartitionId, NavigableMap<Long, RemoteObjectIndex.RangeReference>> staged = mutableCopy(snapshot.byPartition);
         for (SharedObjectMetadata object : objects) {
             mergeObject(staged, Objects.requireNonNull(object, "object"));
         }
         persist(flatten(staged));
-        byPartition = immutable(staged);
+        snapshot = new Snapshot(staged);
     }
 
     private static void mergeObject(

@@ -104,6 +104,13 @@ final class StreamObjectIndexCache {
         }
     }
 
+    /** Return only immutable index metadata already available without a Range GET or wait. */
+    synchronized Optional<StreamObjectIndexReader.IndexSnapshot> cached(RemoteObjectIndex.RangeReference reference) {
+        var future = entries.get(Key.from(reference));
+        return future == null || !future.isDone() || future.isCompletedExceptionally()
+            ? Optional.empty() : future.getNow(Optional.empty());
+    }
+
     synchronized int size() {
         return entries.size();
     }

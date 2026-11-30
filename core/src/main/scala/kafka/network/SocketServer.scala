@@ -26,7 +26,7 @@ import java.util.Optional
 import java.util.concurrent._
 import java.util.concurrent.atomic._
 import kafka.network.Processor._
-import kafka.network.RequestChannel.{CloseConnectionResponse, EndThrottlingResponse, NoOpResponse, SendResponse, StartThrottlingResponse}
+import kafka.network.RequestChannel.{CloseConnectionResponse, EndThrottlingResponse, NoOpResponse, ProduceAdmitted, SendResponse, StartThrottlingResponse}
 import kafka.server.{BrokerReconfigurable, KafkaConfig}
 import org.apache.kafka.common.message.ApiMessageType.ListenerType
 import kafka.utils._
@@ -36,9 +36,9 @@ import org.apache.kafka.common.memory.{MemoryPool, SimpleMemoryPool}
 import org.apache.kafka.common.metrics._
 import org.apache.kafka.common.metrics.stats.{Avg, CumulativeSum, Meter, Rate}
 import org.apache.kafka.common.network.KafkaChannel.ChannelMuteEvent
-import org.apache.kafka.common.network.{ChannelBuilder, ChannelBuilders, ClientInformation, KafkaChannel, ListenerName, ListenerReconfigurable, NetworkSend, Selectable, Send, ServerConnectionId, Selector => KSelector}
+import org.apache.kafka.common.network.{ChannelBuilder, ChannelBuilders, ClientInformation, KafkaChannel, ListenerName, ListenerReconfigurable, NetworkReceive, NetworkSend, Selectable, Send, ServerConnectionId, Selector => KSelector}
 import org.apache.kafka.common.protocol.ApiKeys
-import org.apache.kafka.common.requests.{ApiVersionsRequest, RequestContext, RequestHeader}
+import org.apache.kafka.common.requests.{ApiVersionsRequest, ProduceRequest, RequestContext, RequestHeader}
 import org.apache.kafka.common.security.auth.SecurityProtocol
 import org.apache.kafka.common.utils.{KafkaThread, LogContext, Time, Utils}
 import org.apache.kafka.common.{Endpoint, KafkaException, MetricName, Reconfigurable}
@@ -827,6 +827,30 @@ private[kafka] class Processor(
   private val newConnections = new ArrayBlockingQueue[SocketChannel](connectionQueueSize)
   private val inflightResponses = mutable.Map[String, RequestChannel.Response]()
   private val responseQueue = new LinkedBlockingDeque[RequestChannel.Response]()
+  private val producePipelineEnabled = apiVersionManager.listenerType() == ListenerType.BROKER &&
+    securityProtocol == SecurityProtocol.PLAINTEXT &&
+    java.lang.Boolean.parseBoolean(String.valueOf(config.originals().get("shared.storage.wal.experimental.produce.pipelining")))
+  private val maxProducePipelines = 16
+  private val maxPipelinedRequests = 5
+  private val maxPipelinedBytes = 2 * 1024 * 1024
+  @volatile private var pipelinedProduceRequests = 0L
+  private val producePipelineMetricTags = Map("listener" -> listenerName.value, "networkProcessor" -> id.toString).asJava
+  if (producePipelineEnabled)
+    metricsGroup.newGauge("PipelinedProduceRequests", () => pipelinedProduceRequests, producePipelineMetricTags)
+
+  // Owned by the processor thread. The selector mute controls receiving, independently of ordered sends.
+  private class ProducePipeline {
+    val pending = mutable.Queue[RequestChannel.Request]()
+    val responses = mutable.Map[RequestChannel.Request, RequestChannel.Response]()
+    var bytes = 0
+    var throttles = 0
+    var deferred: Option[NetworkReceive] = None
+    var quotasInactive: Option[() => Boolean] = None
+
+    def canReceive: Boolean = throttles == 0 && pending.size < maxPipelinedRequests &&
+      bytes < maxPipelinedBytes && quotasInactive.exists(_.apply())
+  }
+  private val producePipelines = mutable.Map[String, ProducePipeline]()
 
   private[kafka] val metricTags = mutable.LinkedHashMap(
     ListenerMetricTag -> listenerName.value,
@@ -935,7 +959,10 @@ private[kafka] class Processor(
     while ({currentResponse = dequeueResponse(); currentResponse != null}) {
       val channelId = currentResponse.request.context.connectionId
       try {
-        currentResponse match {
+        val pipeline = if (producePipelineEnabled) producePipelines.get(channelId) else None
+        if (pipeline.isDefined) {
+          processPipelinedResponse(channelId, pipeline.get, currentResponse)
+        } else currentResponse match {
           case response: NoOpResponse =>
             // There is no response to send to the client, we need to read more pipelined requests
             // that are sitting in the server's socket buffer
@@ -960,6 +987,7 @@ private[kafka] class Processor(
             // the client.
             handleChannelMuteEvent(channelId, ChannelMuteEvent.THROTTLE_ENDED)
             tryUnmuteChannel(channelId)
+          case _: ProduceAdmitted => // The response or disconnect already closed the admission window.
           case _ =>
             throw new IllegalArgumentException(s"Unknown response type: ${currentResponse.getClass}")
         }
@@ -967,6 +995,69 @@ private[kafka] class Processor(
         case e: Throwable =>
           processChannelException(channelId, s"Exception while processing response for $channelId", e)
       }
+    }
+  }
+
+  private def processPipelinedResponse(connectionId: String, pipeline: ProducePipeline, response: RequestChannel.Response): Unit = {
+    response match {
+      case admitted: ProduceAdmitted =>
+        if (pipeline.pending.lastOption.contains(admitted.request)) {
+          pipeline.quotasInactive = Some(admitted.quotasInactive)
+          resumePipelinedReceive(connectionId, pipeline)
+        }
+      case _: StartThrottlingResponse =>
+        pipeline.throttles += 1
+        selector.mute(connectionId)
+      case _: EndThrottlingResponse =>
+        pipeline.throttles -= 1
+        resumePipelinedReceive(connectionId, pipeline)
+      case terminal if pipeline.pending.contains(terminal.request) =>
+        pipeline.responses.put(terminal.request, terminal)
+        sendNextPipelinedResponse(connectionId, pipeline)
+      case terminal => updateRequestMetrics(terminal)
+    }
+  }
+
+  private def sendNextPipelinedResponse(connectionId: String, pipeline: ProducePipeline): Unit = {
+    if (!inflightResponses.contains(connectionId)) {
+      pipeline.pending.headOption.flatMap(pipeline.responses.remove).foreach { response =>
+        response.request.responseDequeueTimeNanos = Time.SYSTEM.nanoseconds
+        response match {
+          case send: SendResponse => sendResponse(send, send.responseSend)
+          case _: CloseConnectionResponse =>
+            updateRequestMetrics(response)
+            close(connectionId)
+          case _: NoOpResponse =>
+            updateRequestMetrics(response)
+            completePipelinedResponse(connectionId, pipeline)
+          case _ => throw new IllegalStateException("Unexpected response in Produce pipeline")
+        }
+      }
+    }
+  }
+
+  private def completePipelinedResponse(connectionId: String, pipeline: ProducePipeline): Unit = {
+    pipeline.bytes -= pipeline.pending.dequeue().sizeInBytes
+    resumePipelinedReceive(connectionId, pipeline)
+    sendNextPipelinedResponse(connectionId, pipeline)
+  }
+
+  private def resumePipelinedReceive(connectionId: String, pipeline: ProducePipeline): Unit = {
+    if (pipeline.pending.isEmpty && pipeline.throttles == 0) {
+      producePipelines.remove(connectionId)
+      pipeline.deferred match {
+        case Some(receive) => processCompletedReceive(receive)
+        case None => tryUnmuteChannel(connectionId)
+      }
+    } else if (pipeline.deferred.isEmpty && pipeline.canReceive) {
+      tryUnmuteChannel(connectionId)
+    }
+  }
+
+  private def clearProducePipeline(connectionId: String): Unit = {
+    producePipelines.remove(connectionId).foreach { pipeline =>
+      pipeline.deferred.foreach(_.close())
+      pipeline.responses.values.foreach(updateRequestMetrics)
     }
   }
 
@@ -1000,63 +1091,93 @@ private[kafka] class Processor(
   }
 
   private def processCompletedReceives(): Unit = {
-    selector.completedReceives.forEach { receive =>
-      var header: RequestHeader = null
-      var req: RequestChannel.Request = null
-      try {
-        openOrClosingChannel(receive.source) match {
-          case Some(channel) =>
-            header = parseRequestHeader(apiVersionManager, receive.payload)
-            if (header.apiKey == ApiKeys.SASL_HANDSHAKE && channel.maybeBeginServerReauthentication(receive,
-              () => time.nanoseconds()))
-              trace(s"Begin re-authentication: $channel")
-            else {
-              val nowNanos = time.nanoseconds()
-              if (channel.serverAuthenticationSessionExpired(nowNanos)) {
-                // be sure to decrease connection count and drop any in-flight responses
-                debug(s"Disconnecting expired channel: $channel : $header")
-                close(channel.id)
-                receive.close() // return buffer to memory pool
-                expiredConnectionsKilledCount.record(null, 1, 0)
-              } else {
-                val connectionId = receive.source
-                val context = new RequestContext(header, connectionId, channel.socketAddress, Optional.of(channel.socketPort()),
-                  channel.principal, listenerName, securityProtocol, channel.channelMetadataRegistry.clientInformation,
-                  isPrivilegedListener, channel.principalSerde)
+    selector.completedReceives.forEach(processCompletedReceive)
+    selector.clearCompletedReceives()
+  }
 
-                req = new RequestChannel.Request(processor = id, context = context,
-                  startTimeNanos = nowNanos, memoryPool, receive.payload, requestChannel.metrics, None)
+  private def processCompletedReceive(receive: NetworkReceive): Unit = {
+    val connectionId = receive.source
+    val pipeline = if (producePipelineEnabled) producePipelines.get(connectionId) else None
+    val startPosition = receive.payload.position()
+    var header: RequestHeader = null
+    var req: RequestChannel.Request = null
+    try {
+      openOrClosingChannel(receive.source) match {
+        case Some(channel) =>
+          header = parseRequestHeader(apiVersionManager, receive.payload)
+          if (pipeline.exists(state => !state.canReceive || header.apiKey != ApiKeys.PRODUCE)) {
+            deferPipelineReceive(pipeline.get, receive, startPosition)
+          } else if (header.apiKey == ApiKeys.SASL_HANDSHAKE && channel.maybeBeginServerReauthentication(receive,
+            () => time.nanoseconds()))
+            trace(s"Begin re-authentication: $channel")
+          else {
+            val nowNanos = time.nanoseconds()
+            if (channel.serverAuthenticationSessionExpired(nowNanos)) {
+              // be sure to decrease connection count and drop any in-flight responses
+              debug(s"Disconnecting expired channel: $channel : $header")
+              close(channel.id)
+              receive.close() // return buffer to memory pool
+              expiredConnectionsKilledCount.record(null, 1, 0)
+            } else {
+              val context = new RequestContext(header, connectionId, channel.socketAddress, Optional.of(channel.socketPort()),
+                channel.principal, listenerName, securityProtocol, channel.channelMetadataRegistry.clientInformation,
+                isPrivilegedListener, channel.principalSerde)
 
-                // KIP-511: ApiVersionsRequest is intercepted here to catch the client software name
-                // and version. It is done here to avoid wiring things up to the api layer.
-                if (header.apiKey == ApiKeys.API_VERSIONS) {
-                  val apiVersionsRequest = req.body[ApiVersionsRequest]
-                  if (apiVersionsRequest.isValid) {
-                    channel.channelMetadataRegistry.registerClientInformation(new ClientInformation(
-                      apiVersionsRequest.data.clientSoftwareName,
-                      apiVersionsRequest.data.clientSoftwareVersion))
-                  }
+              req = new RequestChannel.Request(processor = id, context = context,
+                startTimeNanos = nowNanos, memoryPool, receive.payload, requestChannel.metrics, None)
+
+              // KIP-511: ApiVersionsRequest is intercepted here to catch the client software name
+              // and version. It is done here to avoid wiring things up to the api layer.
+              if (header.apiKey == ApiKeys.API_VERSIONS) {
+                val apiVersionsRequest = req.body[ApiVersionsRequest]
+                if (apiVersionsRequest.isValid) {
+                  channel.channelMetadataRegistry.registerClientInformation(new ClientInformation(
+                    apiVersionsRequest.data.clientSoftwareName,
+                    apiVersionsRequest.data.clientSoftwareVersion))
                 }
+              }
+              val canPipeline = producePipelineEnabled && header.apiKey == ApiKeys.PRODUCE && {
+                val produce = req.body[ProduceRequest]
+                produce.acks() == 1 && produce.transactionalId() == null &&
+                  req.sizeInBytes <= maxPipelinedBytes - pipeline.fold(0)(_.bytes)
+              }
+              if (canPipeline && (pipeline.isDefined || producePipelines.size < maxProducePipelines)) {
+                val state = producePipelines.getOrElseUpdate(connectionId, new ProducePipeline)
+                if (state.pending.nonEmpty) pipelinedProduceRequests += 1
+                req.allowProducePipelining = true
+                state.pending.enqueue(req)
+                state.bytes += req.sizeInBytes
+                state.quotasInactive = None
+                selector.mute(connectionId)
+                requestChannel.sendRequest(req)
+              } else if (pipeline.isDefined) {
+                deferPipelineReceive(pipeline.get, receive, startPosition)
+              } else {
                 requestChannel.sendRequest(req)
                 selector.mute(connectionId)
                 handleChannelMuteEvent(connectionId, ChannelMuteEvent.REQUEST_RECEIVED)
               }
             }
-          case None =>
-            // This should never happen since completed receives are processed immediately after `poll()`
-            throw new IllegalStateException(s"Channel ${receive.source} removed from selector before processing completed receive")
-        }
-      } catch {
-        // note that even though we got an exception, we can assume that receive.source is valid.
-        // Issues with constructing a valid receive object were handled earlier
-        case e: Throwable =>
-          if (header == null || req == null) {
-             receive.close() // return buffer to memory pool
           }
-          processChannelException(receive.source, s"Exception while processing request from ${receive.source}", e)
+        case None =>
+          // This should never happen since completed receives are processed immediately after `poll()`
+          throw new IllegalStateException(s"Channel ${receive.source} removed from selector before processing completed receive")
       }
+    } catch {
+      // note that even though we got an exception, we can assume that receive.source is valid.
+      // Issues with constructing a valid receive object were handled earlier
+      case e: Throwable =>
+        if (header == null || req == null) {
+           receive.close() // return buffer to memory pool
+        }
+        processChannelException(receive.source, s"Exception while processing request from ${receive.source}", e)
     }
-    selector.clearCompletedReceives()
+  }
+
+  private def deferPipelineReceive(pipeline: ProducePipeline, receive: NetworkReceive, startPosition: Int): Unit = {
+    receive.payload.position(startPosition)
+    pipeline.deferred = Some(receive)
+    selector.mute(receive.source)
   }
 
   private def processCompletedSends(): Unit = {
@@ -1074,8 +1195,12 @@ private[kafka] class Processor(
         // Try unmuting the channel. If there was no quota violation and the channel has not been throttled,
         // it will be unmuted immediately. If the channel has been throttled, it will unmuted only if the throttling
         // delay has already passed by now.
-        handleChannelMuteEvent(send.destinationId, ChannelMuteEvent.RESPONSE_SENT)
-        tryUnmuteChannel(send.destinationId)
+        producePipelines.get(send.destinationId) match {
+          case Some(pipeline) => completePipelinedResponse(send.destinationId, pipeline)
+          case None =>
+            handleChannelMuteEvent(send.destinationId, ChannelMuteEvent.RESPONSE_SENT)
+            tryUnmuteChannel(send.destinationId)
+        }
       } catch {
         case e: Throwable => processChannelException(send.destinationId,
           s"Exception while processing completed send to ${send.destinationId}", e)
@@ -1097,6 +1222,7 @@ private[kafka] class Processor(
           throw new IllegalStateException(s"connectionId has unexpected format: $connectionId")
         }.remoteHost
         inflightResponses.remove(connectionId).foreach(updateRequestMetrics)
+        clearProducePipeline(connectionId)
         // the channel has been closed by the selector but the quotas still need to be updated
         connectionQuotas.dec(listenerName, InetAddress.getByName(remoteHost))
         // Call listeners to notify for closed connection.
@@ -1135,6 +1261,7 @@ private[kafka] class Processor(
         () -> listener.onDisconnect(connectionId)}))
 
       inflightResponses.remove(connectionId).foreach(response => updateRequestMetrics(response))
+      clearProducePipeline(connectionId)
     }
   }
 
@@ -1194,6 +1321,7 @@ private[kafka] class Processor(
     selector.channels.forEach { channel =>
       close(channel.id)
     }
+    producePipelines.keys.toList.foreach(clearProducePipeline)
     selector.close()
     metricsGroup.removeMetric(IdlePercentMetricName, Map(NetworkProcessorMetricTag -> id.toString).asJava)
   }
@@ -1212,7 +1340,7 @@ private[kafka] class Processor(
 
   private def dequeueResponse(): RequestChannel.Response = {
     val response = responseQueue.poll()
-    if (response != null)
+    if (response != null && !response.isInstanceOf[ProduceAdmitted])
       response.request.responseDequeueTimeNanos = Time.SYSTEM.nanoseconds
     response
   }
@@ -1267,6 +1395,8 @@ private[kafka] class Processor(
       }
     } finally {
       metricsGroup.removeMetric("IdlePercent", Map("networkProcessor" -> id.toString).asJava)
+      if (producePipelineEnabled)
+        metricsGroup.removeMetric("PipelinedProduceRequests", producePipelineMetricTags)
       metrics.removeMetric(expiredConnectionsKilledCountMetricName)
     }
   }

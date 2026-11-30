@@ -64,19 +64,24 @@ class SharedObjectStreamingPackerTest {
 
             assertThrows(IllegalStateException.class, plan::metadata);
             List<ByteBuffer> parts = new ArrayList<>();
+            List<Integer> partSizes = new ArrayList<>();
             long emitted = 0L;
             try (ObjectStore.PartSource source = plan.openPartSource()) {
-                ByteBuffer part;
-                while ((part = source.nextPart()) != null) {
-                    parts.add(part);
-                    emitted += part.remaining();
+                List<ByteBuffer> part;
+                while ((part = source.nextPartBuffers()) != null) {
+                    assertTrue(part.stream().allMatch(ByteBuffer::isReadOnly));
+                    int size = part.stream().mapToInt(ByteBuffer::remaining).sum();
+                    partSizes.add(size);
+                    parts.addAll(part);
+                    emitted += size;
                 }
             }
 
             assertEquals(plan.objectSize(), emitted);
-            assertTrue(parts.size() > 1);
-            for (int i = 0; i < parts.size() - 1; i++) {
-                assertEquals(128, parts.get(i).remaining());
+            assertTrue(partSizes.size() > 1);
+            assertTrue(parts.size() > partSizes.size());
+            for (int i = 0; i < partSizes.size() - 1; i++) {
+                assertEquals(128, partSizes.get(i));
             }
             assertThrows(IllegalStateException.class, plan::openPartSource);
 

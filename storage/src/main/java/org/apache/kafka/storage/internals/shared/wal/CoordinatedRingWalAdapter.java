@@ -25,11 +25,13 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
 
 /** Experimental SharedWal implementation. No automatic migration or legacy-writer fencing. */
 public final class CoordinatedRingWalAdapter implements SharedWal {
@@ -508,6 +510,24 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
     @Override
     public long reclaim(WalReclaimPolicy policy, long desiredBytes) throws IOException {
         return coordinator.reclaim(policy, desiredBytes);
+    }
+
+    /**
+     * Verify the reclaimable prefix before taking the caller's index lock. Hold
+     * that lock from retirement through durable head publication and index update
+     * so a reader sees either the existing local batch or the updated index.
+     */
+    public long reclaimWithIndexUpdate(RemoteCoverageWalReclaimPolicy policy, Object indexLock, LongConsumer updateIndex)
+            throws IOException {
+        Objects.requireNonNull(indexLock, "indexLock");
+        Objects.requireNonNull(updateIndex, "updateIndex");
+        return coordinator.reclaim(policy, Long.MAX_VALUE, (retiredBefore, step) -> {
+            synchronized (indexLock) {
+                long reclaimed = step.commit();
+                updateIndex.accept(retiredBefore);
+                return reclaimed;
+            }
+        });
     }
 
     @Override

@@ -87,6 +87,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
     private final TreeMap<Long, Committed> committed = new TreeMap<>();
     private final ThreadLocal<Boolean> replaying = ThreadLocal.withInitial(() -> false);
     private final ThreadLocal<Boolean> inReclaim = ThreadLocal.withInitial(() -> false);
+    private final boolean sharedBarriers;
     private volatile Thread checkpointThread;
     private volatile Thread completionThread;
     private final ExecutorService checkpoints =
@@ -112,6 +113,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
     private boolean scheduled;
     private boolean rebasing;
     private boolean reclaiming;
+    private boolean headCheckpointQueued;
     // A negative coverage result is only a hint to defer another disk read.
     // Actual reclamation always rereads and validates the complete block.
     private ReclaimBlocker reclaimBlocker;
@@ -162,6 +164,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         restoreBlocks(allocator, recovered);
         this.committedTail = state.tail();
         this.nextGroup = Math.addExact(state.lastGroup(), 1);
+        this.sharedBarriers = writer.transferBarrierOwnership(checkpoint, this::scheduleBarrier);
     }
 
     private static BlockRingCheckpoint.State recoverEmpty(BlockRingAllocator allocator,
@@ -303,6 +306,17 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         }
     }
 
+    private void scheduleBarrier() {
+        synchronized (lock) {
+            if (failure != null) {
+                writer.failUnforced(failure);
+            } else if (!scheduled) {
+                scheduled = true;
+                checkpoints.execute(this::commitLoop);
+            }
+        }
+    }
+
     private void commitLoop() {
         try {
             while (true) {
@@ -310,6 +324,12 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                 long tail;
                 synchronized (lock) {
                     if (failure != null) return;
+                    if (sharedBarriers && headCheckpointQueued) {
+                        // The head task is already in this executor. Yield before taking more data
+                        // so continuous writes cannot postpone a ready reclamation checkpoint.
+                        checkpoints.execute(this::commitLoop);
+                        return;
+                    }
                     long forcedTail = allocator.contiguousForcedTail();
                     tail = committedTail;
                     for (Pending item : pending.values()) {
@@ -317,34 +337,50 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                         tail = item.address.end();
                         cohort.add(item);
                     }
-                    if (cohort.isEmpty()) {
+                    if (cohort.isEmpty() && (!sharedBarriers || !writer.hasWrittenBlocks())) {
                         scheduled = false;
                         return;
                     }
                 }
-                checkpoint.advanceTail(tail, cohort.get(cohort.size() - 1).lastId);
-                synchronized (lock) {
-                    if (failure != null) return;
-                    allocator.tailCheckpointForced(tail);
-                    committedTail = tail;
-                    long cohortGroups = 0;
-                    for (Pending item : cohort) {
-                        pending.remove(item.address.reservedStart());
-                        committed.put(
-                                item.address.blockStart(), new Committed(item.address, false));
-                        cohortGroups += item.groupCount;
-                        durableBytes += item.recordBytes;
-                    }
-                    durableCohorts++;
-                    durableGroups += cohortGroups;
-                    maxGroupsPerCohort = Math.max(maxGroupsPerCohort, cohortGroups);
-                    completions.execute(() -> complete(cohort));
+                if (cohort.isEmpty()) {
+                    writer.forceWrittenOrCheckpoint();
+                    continue;
                 }
+                checkpointTail(tail, cohort.get(cohort.size() - 1).lastId);
+                if (!publishCheckpointedCohort(cohort, tail)) return;
             }
         } catch (Throwable t) {
             synchronized (lock) {
                 fenceLocked(t);
             }
+        }
+    }
+
+    private void checkpointTail(long tail, long lastGroup) throws IOException {
+        if (sharedBarriers) {
+            checkpoint.advanceTail(tail, lastGroup, writer::forceWrittenOrCheckpoint);
+        } else {
+            checkpoint.advanceTail(tail, lastGroup);
+        }
+    }
+
+    private boolean publishCheckpointedCohort(List<Pending> cohort, long tail) throws IOException {
+        synchronized (lock) {
+            if (failure != null) return false;
+            allocator.tailCheckpointForced(tail);
+            committedTail = tail;
+            long cohortGroups = 0;
+            for (Pending item : cohort) {
+                pending.remove(item.address.reservedStart());
+                committed.put(item.address.blockStart(), new Committed(item.address, false));
+                cohortGroups += item.groupCount;
+                durableBytes += item.recordBytes;
+            }
+            durableCohorts++;
+            durableGroups += cohortGroups;
+            maxGroupsPerCohort = Math.max(maxGroupsPerCohort, cohortGroups);
+            completions.execute(() -> complete(cohort));
+            return true;
         }
     }
 
@@ -363,10 +399,10 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
             activeReads++;
         }
         try (pin) {
-            var decoded = readBlock(block.address());
+            var decoded = readBorrowedBlock(block.address());
             for (var group : decoded.groups())
                 for (var entry : group.records()) {
-                    if (entry.walOffset() == offset) return entry;
+                    if (entry.walOffset() == offset) return copySelectedEntry(entry);
                 }
             throw new IOException("Unknown WAL record");
         } finally {
@@ -405,13 +441,14 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                 activeReads++;
             }
             try (pin) {
-                var decoded = readBlock(block.getKey().address());
+                var decoded = readBorrowedBlock(block.getKey().address());
                 int matched = 0;
                 for (var group : decoded.groups()) {
                     for (var entry : group.records()) {
                         List<Integer> indexes = block.getValue().get(entry.walOffset());
                         if (indexes != null) {
-                            for (int index : indexes) results[index] = entry;
+                            var owned = copySelectedEntry(entry);
+                            for (int index : indexes) results[index] = owned;
                             matched++;
                         }
                     }
@@ -430,6 +467,20 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
     private AlignedWalBlockCodec.DecodedBlock readBlock(BlockRingAllocator.Address address)
             throws IOException {
         return AlignedWalBlockCodec.decode(readBlockBytes(address), address.blockStart(), high, low, alignment);
+    }
+
+    private AlignedWalBlockCodec.DecodedBlock readBorrowedBlock(BlockRingAllocator.Address address)
+            throws IOException {
+        return AlignedWalBlockCodec.decodeForReadSelection(
+            readBlockBytes(address), address.blockStart(), high, low, alignment);
+    }
+
+    private static AlignedWalBlockCodec.Entry copySelectedEntry(AlignedWalBlockCodec.Entry entry) {
+        WalRecord record = entry.record();
+        if (record.type() != WalRecordType.DATA) return entry;
+        WalRecord owned = WalRecord.data(record.topicIdHigh(), record.topicIdLow(), record.partition(),
+            record.leaderEpoch(), record.firstOffset(), record.lastOffset(), record.payload());
+        return new AlignedWalBlockCodec.Entry(owned, entry.walOffset(), entry.length());
     }
 
     private ByteBuffer readBlockBytes(BlockRingAllocator.Address address) throws IOException {
@@ -482,6 +533,20 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
      * Reclaim complete oldest blocks only after policy approval, reader drainage and head force.
      */
     long reclaim(WalReclaimPolicy policy, long desiredBytes) throws IOException {
+        return reclaim(policy, desiredBytes, (head, step) -> step.commit());
+    }
+
+    @FunctionalInterface
+    interface ReclaimStep {
+        long commit() throws IOException;
+    }
+
+    @FunctionalInterface
+    interface ReclaimCommitter {
+        long commit(long retiredBefore, ReclaimStep step) throws IOException;
+    }
+
+    long reclaim(WalReclaimPolicy policy, long desiredBytes, ReclaimCommitter committer) throws IOException {
         Objects.requireNonNull(policy, "policy");
         if (desiredBytes <= 0) throw new IllegalArgumentException("Invalid desired bytes");
         if (replaying.get()) throw new IOException("Cannot reclaim from replay callback");
@@ -494,7 +559,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         try {
             long released = 0;
             while (released < desiredBytes) {
-                long count = reclaimBatch(policy, desiredBytes - released);
+                long count = reclaimBatch(policy, desiredBytes - released, committer);
                 if (count == 0) break;
                 released = Math.addExact(released, count);
             }
@@ -590,22 +655,29 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         }
     }
 
-    private long reclaimBatch(WalReclaimPolicy policy, long desiredBytes) throws IOException {
+    private long reclaimBatch(WalReclaimPolicy policy, long desiredBytes, ReclaimCommitter committer) throws IOException {
         ReclaimSnapshot snapshot = pinReclaimCandidates(desiredBytes);
         ApprovedPrefix approved;
-        List<BlockRingAllocator.Retirement> retirements;
         try {
             approved = approveReclaimPrefix(snapshot.blocks(), policy);
-            if (approved.blocks().isEmpty()) return 0;
-            retirements = prepareRetirements(approved.blocks());
         } finally {
             for (var pin : snapshot.pins()) pin.close();
         }
+        if (approved.blocks().isEmpty()) return 0;
+        // This reclaim owns the physical prefix. A new reader can still pin it
+        // until retirement begins and is covered by the usual drain below.
+        long retiredBefore = approved.blocks().get(approved.blocks().size() - 1).address().end();
+        return committer.commit(retiredBefore, () -> commitReclaim(approved));
+    }
+
+    private long commitReclaim(ApprovedPrefix approved) throws IOException {
+        var retirements = prepareRetirements(approved.blocks());
         for (var retirement : retirements) awaitReaders(retirement);
         var done = new CompletableFuture<Long>();
         synchronized (lock) {
             checkHealthy();
             checkpoints.execute(() -> finishRetirements(approved.blocks(), retirements, approved.lastId(), done));
+            headCheckpointQueued = true;
         }
         try {
             return done.get();
@@ -622,6 +694,9 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
 
     private void finishRetirements(List<Committed> blocks, List<BlockRingAllocator.Retirement> retirements,
                                    long lastId, CompletableFuture<Long> done) {
+        synchronized (lock) {
+            headCheckpointQueued = false;
+        }
         try {
             checkpoint.advanceHead(retirements.get(retirements.size() - 1).newHead(), lastId);
             long rebase = -1;
@@ -725,6 +800,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         if (failure != null) return;
         failure = error;
         allocator.fence();
+        if (sharedBarriers) writer.failUnforced(error);
         List<Pending> failed = new ArrayList<>(pending.values());
         pending.clear();
         completions.execute(() -> failed.forEach(item -> item.result.completeExceptionally(error)));

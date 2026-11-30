@@ -17,11 +17,13 @@
 package org.apache.kafka.storage.internals.shared.wal;
 
 import org.apache.kafka.storage.internals.shared.SharedStorageEngine;
+import org.apache.kafka.storage.internals.shared.metadata.LocalRemoteObjectCheckpoint;
 import org.apache.kafka.storage.internals.shared.metadata.OffsetRange;
 import org.apache.kafka.storage.internals.shared.metadata.RemoteObjectIndex;
 import org.apache.kafka.storage.internals.shared.metadata.SharedObjectMetadata;
 import org.apache.kafka.storage.internals.shared.metadata.SharedObjectRange;
 import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
+import org.apache.kafka.storage.internals.shared.object.SharedObjectPacker;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -48,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32C;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -789,7 +792,14 @@ class ParallelBlockWalCorrectnessTest {
              var wal = CoordinatedRingWalAdapter.create(path, backend, CAPACITY, ALIGNMENT, 0)) {
             wal.append(record(0, 1)).get(10, TimeUnit.SECONDS);
             backend.countReads.set(true);
-            assertEquals(0, wal.reclaim(policy, 1));
+            // The append future can wake this thread before the completion callback
+            // publishes the block to reclaim. Wait for the first policy inspection.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            do {
+                assertEquals(0, wal.reclaim(policy, 1));
+                if (backend.reads.get() > 0) break;
+                Thread.sleep(1);
+            } while (System.nanoTime() < deadline);
             int reads = backend.reads.get();
             assertTrue(reads > 0);
             assertEquals(0, wal.reclaim(policy, 1));
@@ -1224,6 +1234,44 @@ class ParallelBlockWalCorrectnessTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void bankedRecoveryDoesNotRollBackAValidTailWithMissingData(boolean aio) throws Exception {
+        Path path = dir.resolve("banked-confirmed-data-" + aio);
+        int metadata = CoordinatedRingWalAdapter.BANKED_METADATA_BYTES;
+        byte[] beforeSecond;
+        try (var backend = backend(aio);
+             var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(
+                 path, backend, CAPACITY, ALIGNMENT, 0, 8, CAPACITY)) {
+            wal.append(record(0, 1)).get(10, TimeUnit.SECONDS);
+            beforeSecond = Files.readAllBytes(path);
+            wal.append(record(1, 1)).get(10, TimeUnit.SECONDS);
+        }
+        long fileBytes = CAPACITY + metadata;
+        byte[] confirmed = Files.readAllBytes(path);
+        assertReplayByFileSize(path, aio, fileBytes, List.of(0L, 1L));
+        Path previous = Files.write(dir.resolve("banked-previous-" + aio), beforeSecond);
+        assertReplayByFileSize(previous, aio, fileBytes, List.of(0L));
+
+        // The bytes of a later damaged ACK can match a crash image whose
+        // proposed combined barrier left just the newer checkpoint on disk.
+        byte[] dataLossAfterAck = confirmed.clone();
+        System.arraycopy(beforeSecond, metadata + ALIGNMENT, dataLossAfterAck, metadata + ALIGNMENT, ALIGNMENT);
+        byte[] checkpointOnly = beforeSecond.clone();
+        System.arraycopy(confirmed, 0, checkpointOnly, 0, metadata);
+        assertArrayEquals(dataLossAfterAck, checkpointOnly);
+
+        Files.write(path, checkpointOnly);
+        try (var backend = backend(aio)) {
+            assertThrows(IOException.class, () -> {
+                try (var opened = CoordinatedRingWalAdapter.reopenByFileSize(path, backend, fileBytes, 0, 8, CAPACITY)) {
+                    opened.blockStats();
+                }
+            });
+        }
+        assertArrayEquals(checkpointOnly, Files.readAllBytes(path));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void fileSizeOpeningPreservesLegacyCheckpointFormat(boolean aio) throws Exception {
         Path path = dir.resolve("legacy-by-file-size-" + aio);
         try (WalIoBackend backend = backend(aio);
@@ -1557,6 +1605,69 @@ class ParallelBlockWalCorrectnessTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void selectedBatchPayloadDoesNotRetainTheReadBlock(boolean aio) throws Exception {
+        Path path = dir.resolve("selected-owned-read-" + aio);
+        byte[] expected = {9, 8, 7, 6};
+        try (var backend = new CountingBackend(aio);
+             var wal = CoordinatedRingWalAdapter.create(path, backend, CAPACITY, ALIGNMENT, 0)) {
+            var group = wal.appendBatch(List.of(record(0, 16),
+                WalRecord.data(1, 2, 0, 1, 1, 1, expected))).get(10, TimeUnit.SECONDS);
+            var selected = new WalLocation(group.get(1).offset(), group.get(1).length(), 1, 1, 1);
+            backend.captureRead.set(true);
+            WalRecord single = wal.read(selected);
+            ByteBuffer firstBlock = backend.capturedRead.getAndSet(null);
+            assertNotNull(firstBlock);
+            for (int i = 0; i < firstBlock.capacity(); i++) firstBlock.put(i, (byte) 0);
+            byte[] singlePayload = new byte[expected.length];
+            single.payload().get(singlePayload);
+            assertArrayEquals(expected, singlePayload);
+
+            var records = wal.readBatch(List.of(selected, selected));
+            ByteBuffer secondBlock = backend.capturedRead.getAndSet(null);
+            assertNotNull(secondBlock);
+            for (int i = 0; i < secondBlock.capacity(); i++) secondBlock.put(i, (byte) 0);
+            for (WalRecord record : records) {
+                byte[] payload = new byte[expected.length];
+                record.payload().get(payload);
+                assertArrayEquals(expected, payload);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void selectedReadRejectsCorruptionInAnUnselectedRecord(boolean aio) throws Exception {
+        Path path = dir.resolve("unselected-record-corruption-" + aio);
+        try (WalIoBackend backend = backend(aio);
+             var wal = CoordinatedRingWalAdapter.create(path, backend, CAPACITY, ALIGNMENT, 0)) {
+            var group = wal.appendBatch(List.of(record(0, 16), record(1, 16))).get(10, TimeUnit.SECONDS);
+            var first = new WalLocation(group.get(0).offset(), group.get(0).length(), 1, 0, 0);
+            try (FileChannel file = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                ByteBuffer block = ByteBuffer.allocate(ALIGNMENT);
+                while (block.hasRemaining()) assertTrue(file.read(block, 3L * ALIGNMENT + block.position()) > 0);
+                block.flip();
+                int unselectedPayload = Math.toIntExact(group.get(1).offset()) + WalRecordCodec.HEADER_BYTES;
+                block.put(unselectedPayload, (byte) (block.get(unselectedPayload) ^ 1));
+                CRC32C crc = new CRC32C();
+                ByteBuffer prefix = block.duplicate();
+                prefix.limit(AlignedWalBlockCodec.CRC_OFFSET);
+                crc.update(prefix);
+                ByteBuffer suffix = block.duplicate();
+                suffix.position(AlignedWalBlockCodec.CRC_OFFSET + Integer.BYTES);
+                crc.update(suffix);
+                block.putInt(AlignedWalBlockCodec.CRC_OFFSET, (int) crc.getValue());
+                while (block.hasRemaining()) assertTrue(file.write(block, 3L * ALIGNMENT + block.position()) > 0);
+                file.force(true);
+            }
+            var single = assertThrows(WalCorruptionException.class, () -> wal.read(first));
+            var batch = assertThrows(WalCorruptionException.class, () -> wal.readBatch(List.of(first, first)));
+            assertTrue(single.getMessage().contains("WAL checksum mismatch"));
+            assertTrue(batch.getMessage().contains("WAL checksum mismatch"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void batchReadRejectsCorruptLaterBlockWithoutReturningPartialResults(boolean aio) throws Exception {
         Path path = dir.resolve("batched-corrupt-read-" + aio);
         try (WalIoBackend backend = backend(aio);
@@ -1604,6 +1715,56 @@ class ParallelBlockWalCorrectnessTest {
         } finally {
             readerExecutor.shutdownNow();
             reclaimExecutor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reclaimProofAllowsFetchBeforePublishingTheDurableHead(boolean aio) throws Exception {
+        var reclaimExecutor = Executors.newSingleThreadExecutor(task -> new Thread(task, "held-wal-reader"));
+        var fetchExecutor = Executors.newSingleThreadExecutor();
+        var partition = new SharedPartitionId(1, 2, 0);
+        var checkpoint = new LocalRemoteObjectCheckpoint(dir.resolve("remote-coverage"));
+        try (var backend = new CountingBackend(aio);
+             var ring = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("shared-ring.wal"),
+                 backend, CAPACITY, ALIGNMENT, 0, 16, CAPACITY);
+             var engine = new SharedStorageEngine(ring, checkpoint)) {
+            engine.appendData(partition, 3, 0, 0, ByteBuffer.wrap(new byte[] {4})).get(10, TimeUnit.SECONDS);
+            var packed = new SharedObjectPacker().pack(17, engine.uploadCandidates(partition, 0, 1), engine);
+            engine.commitRemoteObject(packed.metadata());
+            backend.holdReader.set(true);
+            var reclaim = reclaimExecutor.submit(engine::reclaimCheckpointedWal);
+            try {
+                assertTrue(backend.readerEntered.await(5, TimeUnit.SECONDS));
+                assertEquals(0, ring.reclaimedBeforeOffset());
+                var fetched = fetchExecutor.submit(() -> engine.readLocal(partition, 0).orElseThrow());
+                assertEquals(4, fetched.get(5, TimeUnit.SECONDS).payload().get());
+                engine.appendData(partition, 3, 1, 1, ByteBuffer.wrap(new byte[] {5})).get(5, TimeUnit.SECONDS);
+                backend.holdFirstForce = true;
+                backend.countForces.set(true);
+            } finally {
+                backend.releaseReader.countDown();
+            }
+            try {
+                assertTrue(backend.firstForceEntered.await(5, TimeUnit.SECONDS));
+                var fetchStarted = new CountDownLatch(1);
+                var fetched = fetchExecutor.submit(() -> {
+                    fetchStarted.countDown();
+                    return engine.readLocal(partition, 0);
+                });
+                assertTrue(fetchStarted.await(5, TimeUnit.SECONDS));
+                assertThrows(TimeoutException.class, () -> fetched.get(200, TimeUnit.MILLISECONDS));
+                backend.releaseFirstForce.countDown();
+                assertTrue(fetched.get(5, TimeUnit.SECONDS).isEmpty());
+            } finally {
+                backend.releaseFirstForce.countDown();
+            }
+            assertEquals(ALIGNMENT, reclaim.get(5, TimeUnit.SECONDS));
+            assertEquals(ALIGNMENT, ring.reclaimedBeforeOffset());
+            assertEquals(5, engine.readLocal(partition, 1).orElseThrow().payload().get());
+        } finally {
+            reclaimExecutor.shutdownNow();
+            fetchExecutor.shutdownNow();
         }
     }
 
@@ -1874,6 +2035,59 @@ class ParallelBlockWalCorrectnessTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void bankedCheckpointSharesItsBarrierWithAlreadyWrittenData(boolean aio) throws Exception {
+        for (boolean fail : List.of(false, true)) {
+            Path path = dir.resolve("shared-wal-barrier-" + aio + "-" + fail);
+            try (var backend = new CountingBackend(aio); var io = backend.create(path)) {
+                long start = CoordinatedRingWalAdapter.BANKED_METADATA_BYTES;
+                io.preallocate(start + CAPACITY);
+                var checkpoint = BlockRingCheckpoint.initialize(io, ALIGNMENT, CAPACITY, 7, 8);
+                var allocator = new BlockRingAllocator(CAPACITY, ALIGNMENT);
+                var writer = new ParallelRingBlockWriter(io, allocator, start, CAPACITY, ALIGNMENT, 7, 8, 2, 8);
+                try (var coordinator = new RingBlockCommitCoordinator(allocator, checkpoint, writer, io, start,
+                    new BlockRingRecovery.Scan(List.of(), -1), ALIGNMENT, ALIGNMENT, 7, 8)) {
+                    coordinator.appendGroups(List.of(List.of(record(0, 1)))).get(10, TimeUnit.SECONDS);
+                    backend.gateBankWrites = true;
+                    backend.countForces.set(true);
+                    backend.failAtForce = fail ? 2 : 0;
+                    var first = coordinator.appendGroups(List.of(List.of(record(1, 1))));
+                    try {
+                        assertTrue(backend.firstBankEntered.await(10, TimeUnit.SECONDS));
+                        assertEquals(1, backend.forces.get());
+                        assertFalse(first.isDone());
+                        var second = coordinator.appendGroups(List.of(List.of(record(2, 1))));
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        while (!writer.hasWrittenBlocks() && System.nanoTime() < deadline) Thread.sleep(1);
+                        assertTrue(writer.hasWrittenBlocks());
+
+                        backend.releaseFirstBank.countDown();
+                        if (fail) {
+                            assertThrows(ExecutionException.class, () -> first.get(10, TimeUnit.SECONDS));
+                            assertThrows(ExecutionException.class, () -> second.get(10, TimeUnit.SECONDS));
+                            assertEquals(2, backend.forces.get());
+                        } else {
+                            assertTrue(backend.secondBankEntered.await(10, TimeUnit.SECONDS));
+                            first.get(10, TimeUnit.SECONDS);
+                            assertFalse(second.isDone());
+                            assertEquals(2, backend.forces.get());
+                            backend.releaseSecondBank.countDown();
+                            second.get(10, TimeUnit.SECONDS);
+                            assertEquals(3, backend.forces.get());
+                        }
+                    } finally {
+                        backend.releaseFirstBank.countDown();
+                        backend.releaseSecondBank.countDown();
+                    }
+                }
+                var recovered = BlockRingCheckpoint.open(io, ALIGNMENT, CAPACITY, 7, 8).scan();
+                assertTrue(recovered.lastGroup() >= 0);
+                assertTrue(fail ? recovered.lastGroup() < 2 : recovered.lastGroup() == 2);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void laterForcedBlockCannotPassAnEarlierFailure(boolean aio) throws Exception {
         Path path = dir.resolve("failure-" + aio);
         try (WalIoBackend backend = backend(aio); WalIoBackend.Handle io = backend.create(path)) {
@@ -2001,6 +2215,8 @@ class ParallelBlockWalCorrectnessTest {
         private final AtomicBoolean countWrites = new AtomicBoolean();
         private final AtomicInteger writes = new AtomicInteger();
         private final AtomicBoolean countReads = new AtomicBoolean();
+        private final AtomicBoolean captureRead = new AtomicBoolean();
+        private final AtomicReference<ByteBuffer> capturedRead = new AtomicReference<>();
         private final AtomicInteger reads = new AtomicInteger();
         private final AtomicInteger maxReadRequest = new AtomicInteger();
         private volatile int failAtWrite;
@@ -2009,6 +2225,12 @@ class ParallelBlockWalCorrectnessTest {
         private volatile int failAtForce;
         private volatile int maxWriteBytes;
         private boolean holdFirstForce;
+        private volatile boolean gateBankWrites;
+        private final AtomicInteger bankWrites = new AtomicInteger();
+        private final CountDownLatch firstBankEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseFirstBank = new CountDownLatch(1);
+        private final CountDownLatch secondBankEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseSecondBank = new CountDownLatch(1);
         private final CountDownLatch firstForceEntered = new CountDownLatch(1);
         private final CountDownLatch releaseFirstForce = new CountDownLatch(1);
         private final AtomicBoolean holdReader = new AtomicBoolean();
@@ -2073,13 +2295,25 @@ class ParallelBlockWalCorrectnessTest {
                             throw new IOException("reader interrupted", e);
                         }
                     }
-                    return handle.read(dst, position);
+                    int result = handle.read(dst, position);
+                    if (captureRead.get()) capturedRead.set(dst.duplicate().clear());
+                    return result;
                 }
 
                 @Override
                 public int write(ByteBuffer src, long position) throws IOException {
                     if (countWrites.get() && writes.incrementAndGet() == failAtWrite)
                         throw new IOException("injected WAL write failure");
+                    if (gateBankWrites && position < CoordinatedRingWalAdapter.BANKED_METADATA_BYTES) {
+                        int slot = bankWrites.incrementAndGet();
+                        if (slot == 1) {
+                            firstBankEntered.countDown();
+                            awaitGate(releaseFirstBank);
+                        } else if (slot == 4) {
+                            secondBankEntered.countDown();
+                            awaitGate(releaseSecondBank);
+                        }
+                    }
                     int originalLimit = src.limit();
                     try {
                         if (maxWriteBytes > 0) src.limit(Math.min(originalLimit, src.position() + maxWriteBytes));

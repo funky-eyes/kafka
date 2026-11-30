@@ -469,7 +469,7 @@ public final class SharedLogSegment extends LogSegment {
         return Optional.of(new ReadWindow(maxBytes, false));
     }
 
-    private static FetchDataInfo materializeFetch(
+    static FetchDataInfo materializeFetch(
         LogOffsetMetadata offsetMetadata,
         SharedStorageEngine.BatchReadResult readResult
     ) {
@@ -481,6 +481,10 @@ public final class SharedLogSegment extends LogSegment {
             // through the returned records without copying it into a second buffer.
             ByteBuffer data = readResult.batches().get(0).slice().asReadOnlyBuffer();
             return new FetchDataInfo(offsetMetadata, MemoryRecords.readableRecords(data));
+        }
+        if (readResult.reusableRemoteBatches() && readResult.sizeInBytes() >= 64 * 1024 &&
+            readResult.batches().size() <= 64) {
+            return new FetchDataInfo(offsetMetadata, new SharedFetchRecords(readResult.batches(), readResult.sizeInBytes()));
         }
         ByteBuffer data = ByteBuffer.allocate(readResult.sizeInBytes());
         for (ByteBuffer batch : readResult.batches()) {

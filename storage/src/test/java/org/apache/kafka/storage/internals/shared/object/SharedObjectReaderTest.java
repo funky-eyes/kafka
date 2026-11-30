@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -52,6 +53,39 @@ class SharedObjectReaderTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void onlyOwnedRemoteBlocksWithinTheResponseBudgetCanBeRetained() throws Exception {
+        PackedObject packed;
+        try (var source = new SharedStorageEngine(
+            new FileSharedWal(tempDir.resolve("owned-range-source"), 1024 * 1024, 256 * 1024))) {
+            for (int offset = 0; offset < 4; offset++) {
+                append(source, offset, offset, new byte[64 * 1024]);
+            }
+            packed = new SharedObjectPacker().pack(2979, source.uploadCandidates(PARTITION, 0, 4), source);
+        }
+        try (var target = new SharedStorageEngine(
+            new FileSharedWal(tempDir.resolve("owned-range-target"), 1024 * 1024, 256 * 1024))) {
+            target.commitRemoteObject(packed.metadata());
+            var store = new RecordingObjectStore(packed.metadata().objectId(), packed.bytes()) {
+                @Override
+                public boolean ownsReadRanges() {
+                    return true;
+                }
+
+                @Override
+                public CompletableFuture<ByteBuffer> rangeRead(long objectId, long position, int length) {
+                    return super.rangeRead(objectId, position, length).thenApply(SharedObjectReaderTest::copy);
+                }
+            };
+            target.installRemoteReader(new SharedObjectReader(store, target.remoteIndex(), 4));
+            assertFalse(target.readBatches(PARTITION, 0, 2 * 64 * 1024, false).reusableRemoteBatches(),
+                "two batches must not retain a block larger than twice the response");
+            var full = target.readBatches(PARTITION, 0, 4 * 64 * 1024, false);
+            assertTrue(full.reusableRemoteBatches(), "four views of one owned block count the backing bytes once");
+            assertTrue(full.batches().stream().allMatch(ByteBuffer::isReadOnly));
+        }
+    }
 
     @Test
     void shouldUseIndexedDataBlockAndIgnoreMetadataPhysicalPosition() throws Exception {
@@ -248,6 +282,341 @@ class SharedObjectReaderTest {
         assertEquals(7, reader.availableRequestCacheSlots());
         pending.complete(slice(packed.bytes(), block.blockPosition(), block.blockLength()));
         assertEquals(8, reader.availableRequestCacheSlots());
+    }
+
+    @Test
+    void fetchOverlapsTwoBlockReadsAndUsesEachBlockOnce() throws Exception {
+        PackedObject packed = packTwoBlocks(1991);
+        DelayedBlockReads store = new DelayedBlockReads(packed);
+        var executor = Executors.newSingleThreadExecutor();
+        try (SharedStorageEngine engine = new SharedStorageEngine(
+            new FileSharedWal(tempDir.resolve("prefetch-fetch"), 1024 * 1024, 4096))) {
+            engine.commitRemoteObject(packed.metadata());
+            engine.installRemoteReader(new SharedObjectReader(store, engine.remoteIndex(), 4, 0));
+            var fetch = executor.submit(() -> engine.readBatches(PARTITION, 0, 1024, false));
+            try {
+                store.secondStarted.get(10, TimeUnit.SECONDS);
+                assertEquals(1, store.firstReads.get());
+                assertFalse(store.first.isDone(), "second block must start before the first completes");
+                store.completeSecond();
+                assertFalse(fetch.isDone(), "the later block cannot satisfy the Fetch before the first");
+                store.completeFirst();
+                var result = fetch.get(10, TimeUnit.SECONDS);
+                assertEquals(2, result.batches().size());
+                assertArrayEquals(new byte[]{1, 2, 3, 4, 5}, toArray(result.batches().get(0)));
+                assertArrayEquals(new byte[]{6, 7, 8, 9}, toArray(result.batches().get(1)));
+                assertEquals(1, store.secondReads.get());
+            } finally {
+                store.completeFirst();
+                store.completeSecond();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void sequentialEngineFetchesReadAheadByAtMostTwoBlocksAndSeekDoesNotExtendWindow() throws Exception {
+        int batchBytes = 32 * 1024;
+        PackedObject packed;
+        try (var source = new SharedStorageEngine(new FileSharedWal(tempDir.resolve("sequence-source"),
+            2 * 1024 * 1024, 256 * 1024))) {
+            for (int offset = 0; offset < 12; offset++) {
+                byte[] bytes = new byte[batchBytes];
+                bytes[0] = (byte) offset;
+                append(source, offset, offset, bytes);
+            }
+            packed = new SharedObjectPacker(batchBytes).pack(2103, source.uploadCandidates(PARTITION, 0, 12), source);
+        }
+        var store = new RecordingObjectStore(packed.metadata().objectId(), packed.bytes());
+        var blocks = StreamObjectFormat.readIndex(packed.bytes(), StreamObjectFormat.readFooter(packed.bytes()));
+        assertEquals(12, blocks.size());
+        try (var engine = new SharedStorageEngine(new FileSharedWal(tempDir.resolve("sequence-sink"),
+            1024 * 1024, 4096))) {
+            engine.commitRemoteObject(packed.metadata());
+            engine.installRemoteReader(new SharedObjectReader(store, engine.remoteIndex()));
+            for (int offset : List.of(0, 2, 8)) {
+                var result = engine.readBatches(PARTITION, offset, 2 * batchBytes, false);
+                assertEquals(2, result.batches().size());
+                assertEquals(offset, result.batches().get(0).get(0));
+                assertEquals(offset + 1, result.batches().get(1).get(0));
+                var positions = store.reads().stream().map(Read::position).toList();
+                int expectedBlocks = offset == 0 ? 2 : offset == 2 ? 6 : 8;
+                assertEquals(expectedBlocks,
+                    blocks.stream().filter(block -> positions.contains(block.blockPosition())).count());
+            }
+        }
+    }
+
+    @Test
+    void adjacentRemoteFetchesOverlapTheNextDemandAndRetainTheValidatedBlock() throws Exception {
+        PackedObject packed = packTwoBlocks(2100);
+        var store = new DelayedBlockReads(packed);
+        var index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        var reader = new SharedObjectReader(store, index);
+        store.completeFirst();
+        reader.read(PARTITION, 0).join(); // Warm only the index and first block.
+        reader.completedRemoteFetch(PARTITION, 0, 1, 8, 65536);
+        assertEquals(0, store.secondReads.get());
+        reader.completedRemoteFetch(PARTITION, 2, 4, 8, 65536);
+        assertEquals(1, store.secondReads.get());
+        var demand = reader.readExact(PARTITION, 5, 9, 8, 4, null);
+        assertFalse(demand.isDone());
+        store.completeSecond();
+        assertArrayEquals(new byte[]{6, 7, 8, 9}, toArray(demand.get(10, TimeUnit.SECONDS).orElseThrow()));
+        assertTrue(reader.read(PARTITION, 8).join().isPresent());
+        assertEquals(1, store.secondReads.get());
+    }
+
+    @Test
+    void futureFetchRequiresWarmIndexMatchingPositionEpochAndSharedCapacity() throws Exception {
+        PackedObject packed = packTwoBlocks(2101);
+        var index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        for (long capacity : List.of(0L, 1024L * 1024)) {
+            var store = new DelayedBlockReads(packed);
+            var reader = new SharedObjectReader(store, index, 4, capacity);
+            reader.completedRemoteFetch(PARTITION, 0, 1, 8, 65536);
+            reader.completedRemoteFetch(PARTITION, 2, 4, 8, 65536);
+            assertEquals(0, store.backing.reads().size(), "a cold index cannot trigger speculative metadata I/O");
+            store.completeFirst();
+            reader.read(PARTITION, 0).join();
+            reader.completedRemoteFetch(PARTITION, 1, 4, 8, 65536);
+            reader.completedRemoteFetch(PARTITION, 0, 1, 7, 65536);
+            reader.completedRemoteFetch(PARTITION, 2, 4, 8, 65536);
+            reader.completedRemoteFetch(PARTITION, 0, 1, 8, 65536);
+            reader.completedRemoteFetch(PARTITION, 2, 4, 8, 512);
+            assertEquals(0, store.secondReads.get());
+            reader.completedRemoteFetch(PARTITION, 0, 1, 8, 65536);
+            reader.completedRemoteFetch(PARTITION, 2, 4, 8, 65536);
+            assertEquals(capacity == 0 ? 0 : 1, store.secondReads.get());
+            store.completeSecond();
+        }
+    }
+
+    @Test
+    void sequentialReadersShareFourReadAheadSlotsWithoutBlockingForegroundReads() throws Exception {
+        var partitions = new ArrayList<SharedPartitionId>();
+        PackedObject packed;
+        try (var source = new SharedStorageEngine(new FileSharedWal(tempDir.resolve("read-ahead-slots"),
+            1024 * 1024, 4096))) {
+            var candidates = new ArrayList<SharedStorageEngine.UploadCandidate>();
+            for (int i = 0; i < 5; i++) {
+                var partition = new SharedPartitionId(1, 2, i);
+                partitions.add(partition);
+                source.appendData(partition, 8, 0, 4, ByteBuffer.wrap(new byte[5])).join();
+                source.appendData(partition, 8, 5, 9, ByteBuffer.wrap(new byte[4])).join();
+                candidates.addAll(source.uploadCandidates(partition, 0, 10));
+            }
+            packed = new SharedObjectPacker(56).pack(2104, candidates, source);
+        }
+        var blocks = StreamObjectFormat.readIndex(packed.bytes(), StreamObjectFormat.readFooter(packed.bytes()));
+        var tails = blocks.stream().filter(block -> block.offsets().startOffset() == 5)
+            .map(StreamObjectFormat.DataBlockIndexEntry::blockPosition).toList();
+        assertEquals(5, tails.size());
+        var gate = new CompletableFuture<Void>();
+        var tailGets = new AtomicInteger();
+        ObjectStore store = new RecordingObjectStore(packed.metadata().objectId(), packed.bytes()) {
+            @Override
+            public CompletableFuture<ByteBuffer> rangeRead(long id, long position, int length) {
+                if (tails.contains(position)) {
+                    tailGets.incrementAndGet();
+                    return gate.thenCompose(ignored -> super.rangeRead(id, position, length));
+                }
+                return super.rangeRead(id, position, length);
+            }
+        };
+        var index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        var reader = new SharedObjectReader(store, index);
+        reader.read(partitions.get(0), 0).join();
+        for (var partition : partitions) {
+            reader.completedRemoteFetch(partition, 0, 2, 8, 65536);
+            reader.completedRemoteFetch(partition, 3, 4, 8, 65536);
+        }
+        assertEquals(4, tailGets.get());
+        assertEquals(8, reader.availableRequestCacheSlots());
+        var demand = reader.read(partitions.get(4), 5);
+        assertEquals(5, tailGets.get());
+        gate.complete(null);
+        assertTrue(demand.get(10, TimeUnit.SECONDS).isPresent());
+        for (var partition : partitions) assertTrue(reader.read(partition, 5).join().isPresent());
+        assertEquals(5, tailGets.get());
+    }
+
+    @Test
+    void failedFutureFetchRetriesOnDemandAndCompletedReadAheadHonorsFence() throws Exception {
+        PackedObject packed = packTwoBlocks(2102);
+        var index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        for (boolean fence : List.of(false, true)) {
+            var store = new DelayedBlockReads(packed);
+            var pins = new ActiveCommittedObjectReads();
+            var reader = new SharedObjectReader(store, index, 4, 1024 * 1024, pins);
+            store.completeFirst();
+            reader.read(PARTITION, 0).join();
+            reader.completedRemoteFetch(PARTITION, 0, 2, 8, 65536);
+            reader.completedRemoteFetch(PARTITION, 3, 4, 8, 65536);
+            assertEquals(1, store.secondReads.get());
+            if (fence) {
+                pins.fence(packed.metadata().objectId());
+                assertFalse(pins.locallyDrainedAfterFence(packed.metadata().objectId()));
+                store.completeSecond();
+                assertTrue(pins.locallyDrainedAfterFence(packed.metadata().objectId()));
+                assertThrows(ExecutionException.class, () -> reader.read(PARTITION, 5).get(10, TimeUnit.SECONDS));
+                assertEquals(1, store.secondReads.get());
+            } else {
+                var demand = reader.read(PARTITION, 5);
+                store.second.completeExceptionally(new IOException("speculative GET failed"));
+                assertArrayEquals(new byte[]{6, 7, 8, 9}, toArray(demand.get(10, TimeUnit.SECONDS).orElseThrow()));
+                assertEquals(2, store.secondReads.get());
+            }
+        }
+    }
+
+    @Test
+    void eightFetchesSharePrefetchWithAnIndependentDemandReader() throws Exception {
+        PackedObject packed = packTwoBlocks(1994);
+        DelayedBlockReads store = new DelayedBlockReads(packed);
+        RemoteObjectIndex index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        var reader = new SharedObjectReader(store, index);
+        List<SharedObjectReader.ReadSession> sessions = new ArrayList<>();
+        try {
+            for (int i = 0; i < 8; i++) {
+                var session = reader.openReadSession(9);
+                sessions.add(session);
+                assertFalse(reader.readExact(PARTITION, 0, 4, 8, 5, session).isDone());
+            }
+            assertEquals(1, store.firstReads.get());
+            assertEquals(1, store.secondReads.get());
+            var abandoned = reader.readExact(PARTITION, 5, 9, 8, 4, sessions.get(0));
+            var survivor = reader.read(PARTITION, 5);
+            assertTrue(abandoned.cancel(false));
+            sessions.get(0).close();
+            assertFalse(survivor.isDone());
+            store.completeSecond();
+            assertArrayEquals(new byte[]{6, 7, 8, 9}, toArray(survivor.get(10, TimeUnit.SECONDS).orElseThrow()));
+            store.completeFirst();
+            for (var session : sessions.subList(1, sessions.size())) {
+                var second = reader.readExact(PARTITION, 5, 9, 8, 4, session);
+                assertArrayEquals(new byte[]{6, 7, 8, 9}, toArray(second.get(10, TimeUnit.SECONDS).orElseThrow()));
+            }
+            assertEquals(1, store.secondReads.get());
+        } finally {
+            sessions.forEach(SharedObjectReader.ReadSession::close);
+            store.completeFirst();
+            store.completeSecond();
+        }
+        assertEquals(8, reader.availableRequestCacheSlots());
+    }
+
+    @Test
+    void pendingDemandSuppressesSpeculationEvenWithNoSharedCache() throws Exception {
+        PackedObject packed = packTwoBlocks(1995);
+        DelayedBlockReads store = new DelayedBlockReads(packed);
+        RemoteObjectIndex index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        var reader = new SharedObjectReader(store, index, 4, 0);
+        var demand = reader.read(PARTITION, 5);
+        try (var session = reader.openReadSession(9)) {
+            var first = reader.readExact(PARTITION, 0, 4, 8, 5, session);
+            assertFalse(first.isDone());
+            var second = reader.readExact(PARTITION, 5, 9, 8, 4, session);
+            assertFalse(second.isDone());
+            assertEquals(1, store.secondReads.get());
+            store.completeSecond();
+            assertArrayEquals(toArray(demand.get(10, TimeUnit.SECONDS).orElseThrow()),
+                toArray(second.get(10, TimeUnit.SECONDS).orElseThrow()));
+        } finally {
+            store.completeFirst();
+            store.completeSecond();
+        }
+        reader.read(PARTITION, 5).get(10, TimeUnit.SECONDS);
+        assertEquals(2, store.secondReads.get(), "completed demand must not populate a disabled shared cache");
+    }
+
+    @Test
+    void failedSharedPrefetchRetriesOnlyForOpenDemand() throws Exception {
+        PackedObject packed = packTwoBlocks(1996);
+        DelayedBlockReads store = new DelayedBlockReads(packed);
+        RemoteObjectIndex index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        var reader = new SharedObjectReader(store, index);
+        try (var session = reader.openReadSession(9)) {
+            reader.readExact(PARTITION, 0, 4, 8, 5, session);
+            var abandoned = reader.readExact(PARTITION, 5, 9, 8, 4, session);
+            var first = reader.read(PARTITION, 5);
+            var second = reader.read(PARTITION, 5);
+            session.close();
+            store.second.completeExceptionally(new IOException("failed speculative transfer"));
+            assertTrue(hasCause(assertThrows(ExecutionException.class,
+                () -> abandoned.get(10, TimeUnit.SECONDS)), CancellationException.class));
+            for (var read : List.of(first, second)) {
+                assertArrayEquals(new byte[]{6, 7, 8, 9}, toArray(read.get(10, TimeUnit.SECONDS).orElseThrow()));
+            }
+            assertEquals(2, store.secondReads.get(), "open waiters share the demand retry");
+        } finally {
+            store.completeFirst();
+            store.completeSecond();
+        }
+    }
+
+    @Test
+    void failedPrefetchDoesNotFailDemandRead() throws Exception {
+        PackedObject packed = packTwoBlocks(1992);
+        DelayedBlockReads store = new DelayedBlockReads(packed);
+        RemoteObjectIndex index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        var reader = new SharedObjectReader(store, index, 4, 0);
+        try (var session = reader.openReadSession(9)) {
+            var first = reader.readExact(PARTITION, 0, 4, 8, 5, session);
+            assertTrue(store.secondStarted.isDone());
+            store.completeFirst();
+            assertArrayEquals(new byte[]{1, 2, 3, 4, 5}, toArray(first.get(10, TimeUnit.SECONDS).orElseThrow()));
+            var second = reader.readExact(PARTITION, 5, 9, 8, 4, session);
+            assertFalse(second.isDone(), "demand must join the prefetch while it is pending");
+            assertEquals(1, store.secondReads.get());
+            store.second.completeExceptionally(new IOException("speculative GET failed"));
+            assertArrayEquals(new byte[]{6, 7, 8, 9}, toArray(second.get(10, TimeUnit.SECONDS).orElseThrow()));
+            assertEquals(2, store.secondReads.get());
+        } finally {
+            store.completeFirst();
+            store.completeSecond();
+        }
+    }
+
+    @Test
+    void closedFetchDoesNotReleasePrefetchPermitOrDrainTheFencedObjectEarly() throws Exception {
+        PackedObject packed = packTwoBlocks(1993);
+        long objectId = packed.metadata().objectId();
+        DelayedBlockReads store = new DelayedBlockReads(packed);
+        RemoteObjectIndex index = new RemoteObjectIndex();
+        index.add(packed.metadata());
+        var active = new ActiveCommittedObjectReads();
+        var reader = new SharedObjectReader(store, index, 4, 0, active);
+        var session = reader.openReadSession(9);
+        try {
+            var first = reader.readExact(PARTITION, 0, 4, 8, 5, session);
+            assertTrue(store.secondStarted.isDone());
+            store.completeFirst();
+            first.get(10, TimeUnit.SECONDS);
+            active.fence(objectId);
+            assertThrows(ExecutionException.class, () ->
+                reader.readExact(PARTITION, 5, 9, 8, 4, session).get(10, TimeUnit.SECONDS));
+            session.close();
+            assertEquals(7, reader.availableRequestCacheSlots());
+            assertFalse(active.locallyDrainedAfterFence(objectId));
+            store.completeSecond();
+            assertEquals(8, reader.availableRequestCacheSlots());
+            assertTrue(active.locallyDrainedAfterFence(objectId));
+            assertEquals(1, store.secondReads.get());
+        } finally {
+            session.close();
+            store.completeFirst();
+            store.completeSecond();
+        }
     }
 
     @Test
@@ -1166,15 +1535,73 @@ class SharedObjectReaderTest {
     }
 
     private PackedObject packObject(long objectId) throws Exception {
+        return packObject(objectId, new SharedObjectPacker());
+    }
+
+    private PackedObject packTwoBlocks(long objectId) throws Exception {
+        return packObject(objectId, new SharedObjectPacker(56));
+    }
+
+    private PackedObject packObject(long objectId, SharedObjectPacker packer) throws Exception {
         try (SharedStorageEngine engine = new SharedStorageEngine(
             new FileSharedWal(tempDir.resolve("shared-object-reader-" + objectId), 1024 * 1024, 4096))) {
             append(engine, 0, 4, new byte[]{1, 2, 3, 4, 5});
             append(engine, 5, 9, new byte[]{6, 7, 8, 9});
-            return new SharedObjectPacker().pack(
+            return packer.pack(
                 objectId,
                 engine.uploadCandidates(PARTITION, 0, 10),
                 engine
             );
+        }
+    }
+
+    private static final class DelayedBlockReads implements ObjectStore {
+        private final PackedObject packed;
+        private final RecordingObjectStore backing;
+        private final List<StreamObjectFormat.DataBlockIndexEntry> blocks;
+        private final AtomicInteger firstReads = new AtomicInteger();
+        private final AtomicInteger secondReads = new AtomicInteger();
+        private final CompletableFuture<ByteBuffer> first = new CompletableFuture<>();
+        private final CompletableFuture<ByteBuffer> second = new CompletableFuture<>();
+        private final CompletableFuture<Void> secondStarted = new CompletableFuture<>();
+
+        private DelayedBlockReads(PackedObject packed) throws IOException {
+            this.packed = packed;
+            backing = new RecordingObjectStore(packed.metadata().objectId(), packed.bytes());
+            blocks = StreamObjectFormat.readIndex(packed.bytes(), StreamObjectFormat.readFooter(packed.bytes()));
+            assertEquals(2, blocks.size());
+        }
+
+        @Override
+        public CompletableFuture<Void> put(long objectId, ByteBuffer data) {
+            return backing.put(objectId, data);
+        }
+
+        @Override
+        public CompletableFuture<ByteBuffer> rangeRead(long objectId, long position, int length) {
+            if (position == blocks.get(0).blockPosition() && firstReads.incrementAndGet() == 1) {
+                return first;
+            }
+            if (position == blocks.get(1).blockPosition() && secondReads.incrementAndGet() == 1) {
+                secondStarted.complete(null);
+                return second;
+            }
+            return backing.rangeRead(objectId, position, length);
+        }
+
+        @Override
+        public CompletableFuture<Void> delete(long objectId) {
+            return backing.delete(objectId);
+        }
+
+        private void completeFirst() {
+            var block = blocks.get(0);
+            first.complete(slice(packed.bytes(), block.blockPosition(), block.blockLength()));
+        }
+
+        private void completeSecond() {
+            var block = blocks.get(1);
+            second.complete(slice(packed.bytes(), block.blockPosition(), block.blockLength()));
         }
     }
 
@@ -1217,7 +1644,7 @@ class SharedObjectReaderTest {
         return result;
     }
 
-    private static final class RecordingObjectStore implements ObjectStore {
+    private static class RecordingObjectStore implements ObjectStore {
         private final long objectId;
         private final ByteBuffer object;
         private final List<Read> reads = new ArrayList<>();

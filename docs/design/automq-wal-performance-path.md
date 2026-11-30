@@ -212,6 +212,262 @@ A 2 CPU / 2 GiB k3s comparison used the same workload and fixture, in the order 
 
 The change in median Produce throughput was -3.5% in the first pair and +5.5% in the reverse pair. This noisy sample does not establish a speedup or exclude a small regression. Whole-run Broker throttled periods / total periods in table order were 234 / 1,785, 223 / 1,767, 237 / 1,759 and 237 / 1,767; client counts were 47 / 1,733, 37 / 1,717, 37 / 1,716 and 48 / 1,721. Resource limits, I/O and shared-host limitations are as stated above. The k3s comparison did not deliberately force writer saturation; the deterministic saturation test supplies that evidence. Exact patch, raw results, runtime JAR hashes, manifests, resource samples, logs and JMX counts are retained in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-capacity-fix.2m8erv5y/`. The runner exited 0 and removed its namespace.
 
+### Saturation-fix candidate versus AutoMQ, RF1
+
+A November 24 follow-up used the same single-Broker 2 CPU / 2 GiB fixture, client source and 500,000-record workload described above. AutoMQ 1.3.4 was followed by the saturation-fix candidate at `530bee80d8`; runtime storage JAR SHA-256 was verified as `45335b56065e1d622a30defd7845065280d8ad66d26b6bc862cb97657ed84e3b` in the application and plugin directories. Experimental early ACK was enabled and its counter was nonzero. Each three-round run validated live and replayed values and uploaded nonempty objects.
+
+| Run | Produce rounds (records/s) | Median produce (records/s) | Median round p99 ACK (ms) | Median round live-read p99 (ms) | Median replay (records/s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AutoMQ 1 | 54,844.74; 77,837.51; 85,682.88 | 77,837.51 | 1,750.005 | 9,183.559 | 57,830.86 |
+| Fix 1 | 57,532.71; 80,824.15; 83,803.63 | 80,824.15 | 1,964.344 | 18,078.061 | 37,724.20 |
+| Fix 2 | 56,429.32; 81,715.42; 76,574.73 | 76,574.73 | 2,299.086 | 17,487.164 | 36,232.63 |
+| AutoMQ 2 | 54,956.84; 86,775.59; 92,463.62 | 86,775.59 | 1,697.117 | 9,169.193 | 58,171.35 |
+
+Paired by run number, the fix's median Produce rate was 3.84% higher and 11.76% lower; median replay was 34.77% and 37.71% lower. The direction of the write difference changed and replay was lower in both pairs. These short runs do not establish stable write parity, a production capacity or equal durability. The first and reverse pairs were separated by another comparison and run in fresh namespaces. Whole-run Broker throttled periods / total periods were 134 / 1,339 and 216 / 1,764 for AutoMQ 1 and fix 1, then 256 / 1,757 and 147 / 1,302 for fix 2 and AutoMQ 2; client counts were 59 / 1,326, 43 / 1,714, 39 / 1,718 and 48 / 1,290. These counts do not measure throttled time or isolate Produce. The runtime hashes, logs, cgroups and full results are in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-fixed-automq-pair-1124/` and `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-fix-reverse-pair-1124/`.
+
+The original four-run sequence accidentally installed the **pre-fix** storage JAR (`88922f645e69016ad0e21528e7eefd8b51205ec5d152e9f35b3343a316d3c2eb`) for its second Kafka run; that result is excluded from the table. Fix 2 and AutoMQ 2 above were rerun in reverse order after the RF2 `acks=-1` comparison, and the fix's runtime JAR was checked again.
+
+### Selective cache invalidation experiment
+
+The engine currently clears the entire bounded local cache after a successful WAL reclaim. An experiment instead invalidated entries below the durable reclaim watermark, retained later entries, advanced the cache generation to reject delayed inserts, and retained the full-clear fallback when no watermark is available. It left the WAL checkpoint and read identity checks in place. Focused engine, reclaim and parallel-WAL tests passed, including NIO/AIO checks that a reclaimed entry disappears while a later cached entry survives and a controlled delayed-append/reclaim interleaving. The final set comprised 140 distinct focused tests; the reclaim class was rerun after its last test was added.
+
+The same RF1 2 CPU / 2 GiB fixture and 500,000-record workload ran baseline, experiment, experiment, baseline. The two test JARs were reconstructed from the same fix JAR by compiling the baseline and changed engine sources with the same Java 25 compiler using `--release 17`, then substituting the resulting engine classes. Non-engine ZIP entries were checked identical; these are reconstructed test artifacts, not independently built release JARs. Runtime application and plugin JAR hashes were checked: baseline `a6ddae14f697f32db7923e6f4988ebc93f9264e016323bfcf22b7cd6c15349e1`, experiment `46106693333ea7ede2153b224756cbaff7b263714be1c079dcedbc265e47fd0d`.
+
+| Run | Produce rounds (records/s) | Median produce (records/s) | Median round p99 ACK (ms) | Median round live-read p99 (ms) | Median replay (records/s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline 1 | 56,085.65; 78,609.42; 82,189.31 | 78,609.42 | 2,325.776 | 17,882.469 | 37,209.63 |
+| Experiment 1 | 61,040.64; 77,986.87; 81,884.93 | 77,986.87 | 2,385.462 | 17,435.476 | 37,008.95 |
+| Experiment 2 | 59,785.00; 81,115.70; 84,481.65 | 81,115.70 | 2,205.313 | 18,608.061 | 37,608.64 |
+| Baseline 2 | 61,918.41; 75,552.18; 88,643.31 | 75,552.18 | 1,839.405 | 18,007.784 | 37,676.09 |
+
+Median Produce changed by -0.79% and +7.36%, while replay changed by -0.54% and -0.18%. These two short comparisons show no clear replay benefit and cannot establish a write gain or exclude a regression. Whole-run cache hits were 190, 198, 217 and 248 in table order; eviction counts were 19,349, 23,461, 22,868 and 19,359. These counters span all stages and do not identify a cause. The experiment scans cache entries during reclamation and did not show the intended read improvement, so its production code and experiment-specific tests were withdrawn. The exact patch, both sources, runtime JAR hashes, tests, outputs, logs and object listings are retained in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-cache-prune-ab-1124/`. The runner exited 0 and removed its namespace.
+
+## RF2, `acks=1`, two-Broker throughput
+
+On November 24, the saturation-fix candidate at `530bee80d8` was measured twice in fresh k3s clusters, using the same 500,000-record workload and client source as the matched RF1 experiment above. Each cluster had two combined Broker/controllers in separate containers of one Pod, on the same four-core node and filesystem. Each Broker was limited to 2 CPU and 2 GiB, with a 250m CPU and 512 MiB request; the shared node and MinIO also compete for those physical resources. Both used OpenJDK 17.0.15, `-Xms512m -Xmx1024m`, 512 MiB maximum direct memory and ZGC. The client ran on another shared node with a 2 CPU / 2 GiB limit but only a 10m CPU request. These are limits, not dedicated cores. The NIO parallel-block WAL and experimental early ACK were enabled; the runtime storage JAR SHA-256 was `45335b56065e1d622a30defd7845065280d8ad66d26b6bc862cb97657ed84e3b` in both the application and plugin directories.
+
+Each run used three partitions with RF2, `min.insync.replicas=2`, four producers, 1 KiB records, no compression, `acks=1`, and the unchanged `linger.ms=5`. Three rounds each sent 3,000 warm-up records and 500,000 measured records, with a concurrent live reader; replay was checked while another 5,000 writes overlapped it. The benchmark waited for both replicas in ISR before each round and checked live and replay records for contents, partition and duplicates. Topic descriptions taken after the run still showed both replicas in ISR for all partitions; this is not continuous ISR monitoring. Both Brokers contributed nonzero WAL and early-ACK counters, and the MinIO buckets contained 484 and 483 uploaded objects totaling approximately 1.58 GB each.
+
+| Run | Produce rounds (records/s) | Median produce (records/s) | Median round p99 ACK (ms) | Median round live-read p99 (ms) | Replay rounds (records/s) | Median replay (records/s) |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| RF2 1 | 63,449.72; 68,447.06; 79,705.38 | 68,447.06 | 2,898.484 | 13,802.510 | 37,867.43; 43,391.63; 45,123.96 | 43,391.63 |
+| RF2 2 | 63,582.02; 74,212.46; 73,547.62 | 73,547.62 | 2,988.410 | 10,392.098 | 35,286.05; 41,774.72; 41,006.55 | 41,006.55 |
+
+These are two short sequential runs, not an AutoMQ comparison or a direct RF1-versus-RF2 comparison: RF1 used one Broker with its own 2 CPU limit, while these two Brokers contend on one physical node. Round p99 values are individual burst-level measurements including client queueing and validation, and their medians are not pooled percentiles. Whole-run cgroup throttled periods / total periods were 15 / 1,590 and 28 / 1,582 for Brokers 0 and 1 in run 1, and 8 / 1,523 and 74 / 1,517 in run 2; client counts were 46 / 1,564 and 67 / 1,500. These figures do not isolate Produce or quantify throttled time. Both replicas share a physical failure domain. Early ACK can precede persistence of either copy; this throughput test did not inject failures or validate cross-machine recovery.
+
+An initial attempt used an 8 GiB shared data-volume limit inherited from the single-Broker fixture and was evicted by kubelet during startup, before any measured workload. The completed retry used the earlier RF2 fixture's 24 GiB volume limit. Its runner exited 0 and removed the test namespace. Manifests, harness, hashes, per-round output, Broker logs, resource samples, counters, topic descriptions, object listings and cleanup records are retained under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf2-2broker-2c2g-retry-1124/`; the failed attempt is retained in `rf2-2broker-2c2g-1124/` under the same parent.
+
+### Selected-record candidate, RF2 `acks=1`
+
+The retained decoder candidate was measured twice using the same two-Broker fixture and workload, with actual RF2, `min.insync.replicas=2`, `acks=1` and experimental early ACK enabled. Both runtime storage JAR copies were verified as `07ea1fe26adf617ead392c764c82e27b0faeb4bcd43781686a49234111631a04`. Each round checked assigned replica count and full ISR before sending, and validated live/replay record contents; post-run Topic descriptions were recorded. Both Brokers reported nonzero early-ACK and WAL block counters in each run. These are absolute RF2 results, not a matched comparison to AutoMQ's actual single-Broker-replica configuration or a paired before/after measurement.
+
+| Run | Produce rounds (records/s) | Median produce | Replay rounds (records/s) | Median replay | Median round p99 ACK (ms) | Median round live-read p99 (ms) |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| RF2 candidate 1 | 63,830.87; 75,874.58; 72,047.65 | 72,047.65 | 46,573.31; 43,638.83; 46,039.67 | 46,039.67 | 3,003.02 | 10,231.58 |
+| RF2 candidate 2 | 68,045.11; 78,285.12; 80,455.75 | 78,285.12 | 51,484.09; 38,423.39; 41,775.45 | 41,775.45 | 2,745.74 | 10,673.82 |
+
+The three replay rounds varied substantially, especially in the second run. Whole-run throttled periods / total periods were 4 / 1,455 and 64 / 1,451 for the two Brokers in run 1, 26 / 1,510 and 55 / 1,508 in run 2; client counts were 59 / 1,433 and 51 / 1,487. Counts do not isolate Produce. Both Brokers and MinIO were on one shared four-core host, with each Broker limited to 2 CPU / 2 GiB; the client ran on another shared node. Early ACK can precede persistence, and these runs did not test machine loss. The raw evidence is under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf2-selection-acks1-1124/`.
+
+## RF2, `acks=-1`, native Kafka comparison
+
+The same two-container, single-node fixture was run in the order native Kafka, shared storage, shared storage, native Kafka, with the same CPU, memory, JVM, client, 3-partition, 1 KiB, 500,000-record, concurrent live-read and replay workload described in the RF2 section. Both configurations used actual RF2 and `min.insync.replicas=2`; the producer used `acks=-1` and the existing `linger.ms=5`. The native comparison is the ordinary Kafka log path in the same fork and distribution, with `storage.extension.class` absent, not an independently built Apache release. Both shared-storage runs installed the fix storage JAR SHA-256 `45335b56065e1d622a30defd7845065280d8ad66d26b6bc862cb97657ed84e3b`. Their experimental early ACK was explicitly disabled; its counters were zero and WAL block counters were nonzero. The client source differs from the RF1 source only in the requested acknowledgement setting.
+
+| Run | Produce rounds (records/s) | Median produce (records/s) | Median round p99 ACK (ms) | Median round live-read p99 (ms) | Median replay (records/s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native 1 | 68,156.89; 87,332.90; 75,638.97 | 75,638.97 | 2,527.440 | 6,417.184 | 75,399.80 |
+| Shared 1 | 21,124.97; 26,584.74; 24,957.55 | 24,957.55 | 7,740.730 | 7,745.747 | 44,149.27 |
+| Shared 2 | 21,665.25; 25,536.13; 26,444.43 | 25,536.13 | 6,802.822 | 6,806.711 | 41,705.35 |
+| Native 2 | 71,596.76; 90,143.71; 19,333.59 | 71,596.76 | 2,376.148 | 6,531.196 | 75,482.76 |
+
+Paired by run number, shared-storage median Produce was 67.00% and 64.33% lower, and replay was 41.45% and 44.75% lower. Each round checked all live and replay records, and post-run Topic descriptions showed both replicas in ISR. Native 2's final round fell to 19,333.59 records/s with a much higher round p99; the cause was not established, and the median does not remove that variability. These are two short same-host comparisons, not long-duration or independent-node acceptance. Round p99 values include client queuing and validation, not just Broker latency. Ordinary Kafka and the shared WAL also have different force and persistence boundaries, so equal RF and `acks=-1` do not by themselves establish equal physical power-loss durability.
+
+For shared 1, the two Brokers reported a total of 56,738 WAL groups and 46,723 completed blocks, about 1.21 groups per block, including follower work, warm-up, live reads and replay. Groups are Kafka batches, not individual messages. This identifies limited coalescing in this run but does not prove it causes the gap. The parallel-block force/barrier time counters are zero placeholders, so they cannot be used to attribute the difference. Whole-run throttled periods / total periods were: native 1 Brokers 1 / 1,216 and 0 / 1,209, client 64 / 1,196; shared 1 Brokers 4 / 2,103 and 14 / 2,103, client 43 / 2,087; shared 2 Brokers 11 / 2,100 and 9 / 2,094, client 51 / 2,080; native 2 Brokers 0 / 1,351 and 1 / 1,355, client 72 / 1,334. These counts do not quantify throttled time or isolate Produce.
+
+Raw measurements, source, manifests, JAR hashes, counters, object listings, Topic descriptions and logs are retained under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf2-acks-all-native-pair-1124/`.
+
+### Selected-record candidate versus native log, RF2 `acks=-1`
+
+After the selected-record decoder experiment, a fresh four-run comparison used native, candidate, candidate, native in the same two-Broker RF2 fixture, with `min.insync.replicas=2`, early ACK disabled, and the same client and workload. Native is the ordinary Kafka log path of this fork, with `storage.extension.class` absent; it is not an independently built Apache release. Both candidate runtime storage JAR copies were verified as `07ea1fe26adf617ead392c764c82e27b0faeb4bcd43781686a49234111631a04`. The native runs loaded the same JAR in the distribution but did not enable the shared extension. Each round verified both assigned replicas and full ISR before sending, checked live and replay contents, and post-run Topic descriptions were collected; this is not continuous ISR monitoring. The candidate's early-ACK counters remained zero and WAL block counters were nonzero.
+
+| Run | Produce rounds (records/s) | Median produce | Median replay | Median round p99 ACK (ms) | Median round live-read p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native 1 | 69,006.53; 68,540.18; 64,511.83 | 68,540.18 | 75,629.05 | 3,296.92 | 7,643.57 |
+| Candidate 1 | 22,104.56; 24,460.23; 25,675.32 | 24,460.23 | 41,289.84 | 7,226.83 | 7,226.33 |
+| Candidate 2 | 21,097.32; 25,179.68; 25,829.33 | 25,179.68 | 42,098.65 | 7,484.67 | 7,487.61 |
+| Native 2 | 69,143.09; 80,807.81; 65,453.36 | 69,143.09 | 75,945.94 | 2,979.07 | 6,136.49 |
+
+Paired by run number, candidate median Produce was 64.31% and 63.58% lower, while replay was 45.40% and 44.57% lower. The two candidate runs reported 56,857 / 56,929 WAL groups and 46,530 / 46,677 blocks in total across both Brokers, about 1.22 groups per block for each whole run. A group contains Kafka batches, not individual messages; this does not establish that batching is the cause. These short same-host runs are not a multi-node resilience test, and the implementations have different local force/persistence boundaries even with matching RF and `acks=-1`. The two Brokers and MinIO shared a four-core physical host; each Broker had a 2 CPU / 2 GiB cgroup limit and the client ran on another shared node. Whole-run throttled periods / total periods were: native 1 Brokers 1 / 1,226 and 2 / 1,229, client 73 / 1,220; candidate 1 Brokers 9 / 2,119 and 8 / 2,114, client 41 / 2,094; candidate 2 Brokers 6 / 2,124 and 8 / 2,116, client 39 / 2,099; native 2 Brokers 1 / 1,204 and 0 / 1,194, client 68 / 1,184. Counts do not isolate Produce. Complete evidence is under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf2-selection-native-pair-1124/`.
+
+### Phase-separated WAL and read diagnostics
+
+On November 24, source `530bee80d8` was profiled in the RF1 `acks=1` and two-Broker RF2 `acks=-1` fixtures above. The benchmark adds wall-clock Produce, live-reader-drain and replay markers but retains the same workload; all six rounds passed live/replay validation and uploaded objects. JFR's JDK `FileForce` event used a 0 ms threshold, while `FileRead` and `JavaMonitorEnter` used a 1 ms threshold; execution and allocation events are samples. The client and Broker are on different nodes. Sequential cross-node clock observations had roughly 0.2-second round-trip uncertainty, so events near phase boundaries can be misclassified. Background uploads and metadata work can overlap any phase. Recording changes runtime cost, so diagnostic throughput is not a performance comparison.
+
+For RF1 across the three Produce windows, JFR captured 438 upload `readLocalLocations` monitor waits totaling 9.94 seconds and 65 Fetch selection waits totaling 1.90 seconds. Across the following live-reader-drain windows, the same categories recorded 765 waits / 11.40 seconds and 86 waits / 2.26 seconds. Durations are sums across waiting threads, not elapsed critical-path time, and waits shorter than 1 ms are omitted. During replay, there were no recorded waits at those lock sites above the threshold and no sampled WAL decode execution in 194 runnable samples. Sampled allocation weights during replay were approximately 4.88 GB attributed to the AWS SDK's response `IoUtils.toByteArray`, 1.49 GB to `SharedLogSegment.materializeFetch`, and 0.04 GB to WAL decoding. These are statistical allocation estimates over three replay windows, not exact allocated bytes or proof that any one site causes the full gap. During Produce/live drain, WAL block reads and body decoding were visible in allocation samples, predominantly on the object-upload path.
+
+During those three replay windows, JFR also recorded 2,471 `SocketRead` events on the S3 range-read path to MinIO, totaling 11.79 seconds across threads. The windows totaled 41.81 seconds of wall time. Socket events used a 1 ms threshold and a 300/s recording throttle, and a single GET can produce multiple reads; these figures are neither complete GET counts nor additive critical-path time. They establish observable remote-read waiting, but do not by themselves show how much bounded prefetch would help.
+
+An additional November 24 diagnostic traced actual MinIO HTTP `GetObject` calls while running the retained selected-record candidate (`07ea1fe26adf617ead392c764c82e27b0faeb4bcd43781686a49234111631a04`) on the same RF1 `acks=1` fixture. Its three replay windows observed 766 / 761 / 783 range GETs across 127 / 126 / 126 object paths; the live-reader-drain windows observed 1,034 / 1,016 / 990 GETs. All observed object GETs in those windows returned HTTP 206. MinIO reported replay GET duration medians 3.69 / 2.70 / 2.97 ms and p95 22.59 / 20.77 / 19.69 ms; these are server-side durations, not end-to-end Fetch latency. Across the three live-drain windows, responses of 16, 32 and 400 bytes appeared approximately 110–115 times each per round, matching the common object-header, footer and index range sizes. Those tiny index reads were uncommon in replay, consistent with index reuse, while ~1 MiB block reads remained frequent. Trace completeness and cross-node phase boundaries are not guaranteed; sequential clock observations had about 0.2-second round-trip uncertainty, and background work can overlap. Tracing changes execution cost, so this is diagnosis, not a throughput comparison. The trace, scripts, timestamps, runtime hash, validated records and cleanup evidence are retained under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-getdiag-1124/`.
+
+The pinned AutoMQ 1.3.4 [`ObjectReader`](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/ObjectReader.java#L153-L172) estimates an object-index suffix, reads that range and retries at the index's actual start if the estimate was insufficient. Our KSO2 format has different validation and migration requirements, including a separately checked header and checksum-verified legacy fallback. A bounded suffix containing the footer and a small index can independently apply the same request-coalescing idea while retaining those checks and falling back to an exact index GET for a larger index.
+
+A separate diagnostic-only build sampled every 128th nonempty engine batch read after local WAL resolution and before remote resolution. Of 12 sampled reads in the three replay windows, 11 had 16 locally missing batches and one had 18; their median selected payload was 1,042,240 bytes. Nine sampled live-drain reads each had 16 locally missing batches. This is a small deterministic sample, not a distribution of all requests or a physical GET count: multiple missing batches can reuse the same remote DataBlock. A concurrent MinIO trace saw 753 / 762 / 762 replay GETs on 126 / 126 / 125 object paths; cross-node clock-boundary and trace-completeness limitations are the same as above. The sample supports investigating per-Fetch block reuse and bounded readahead, but does not establish that parallelizing the sampled batch misses will reduce GET latency. All live/replay records were validated; the diagnostic build, source, phase markers, trace and analyzer are under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-fetchshape-1124/`. Instrumented throughput is not used for comparisons.
+
+A second diagnostic-only build sampled every 128th remote read session and counted distinct `(object, DataBlock position)` pairs without logging their identities. In the three replay windows, all 12 sampled sessions resolved 16 batches: six touched two distinct blocks and six touched three. In live-drain, 11 sampled sessions resolved 16 batches each: one touched one block, five touched two and five touched three. The counts describe blocks addressed by a session, not cache misses or physical GETs; the instrumented code altered runtime cost. The accompanying trace observed 756 / 762 / 770 replay GETs over 126 objects in each round, subject to the same trace and clock limitations. All records and object uploads were validated. This small sample makes block-aware bounded readahead a concrete next experiment, but does not show its expected speedup. In particular, the existing per-request cache admits eight sessions at 1 MiB each and can evict an in-flight entry; naive parallel batch reads could duplicate GETs or increase outstanding memory. A candidate needs a byte and request cap, in-flight coalescing/pinning, ordered results and explicit cancellation, alternate-copy, fencing and GC-lease tests. Diagnostic source, hash, trace, sample analyzer and logs are under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-fetchblocks-1124/`.
+
+An exploratory candidate read a 4 KiB object tail instead of a 32-byte footer, reused an index contained in that tail, and fell back to an exact index GET otherwise. The RF1 `acks=1` fixture ran baseline, exploratory candidate, candidate, baseline with three 500,000-record rounds per run, full live/replay record validation and nonempty object uploads. Both storage artifacts were reconstructed from the selected-record candidate with only `StreamObjectIndexReader` classes changed, compiled with Java 25 `--release 17` for the Java 17 Broker; application and plugin runtime copies were hash checked. Baseline SHA-256 was `7c798363ca079f12a248b66d922fd9dfbd0cde9c27f9e8192117d9dce33e549a` and exploratory candidate SHA-256 was `f07f032f5e96bc3d7e9ba15b22e1f51948ea01cda5d72b811b515dedbe2963ba`.
+
+| Run | Produce rounds (records/s) | Median produce | Median replay | Median round p99 ACK (ms) | Median round live-read p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline 1 | 55,891.38; 87,742.87; 80,704.74 | 80,704.74 | 34,727.22 | 2,166.85 | 17,437.15 |
+| Exploratory 1 | 58,906.13; 83,699.11; 87,776.81 | 83,699.11 | 36,488.91 | 2,029.47 | 18,406.74 |
+| Exploratory 2 | 56,113.19; 84,427.16; 79,758.03 | 79,758.03 | 35,304.56 | 2,199.74 | 18,285.88 |
+| Baseline 2 | 60,519.99; 77,551.27; 80,456.57 | 77,551.27 | 36,851.41 | 2,083.13 | 18,839.96 |
+
+Paired median Produce changed by +3.71% / +2.85% and replay by +5.07% / -4.20%. The direction of the replay result changed and these shared-host runs do not establish a stable benefit or exclude regression. Whole-run Broker throttled periods / total periods were 215 / 1,764, 192 / 1,778, 176 / 1,792 and 222 / 1,772; client counts were 35 / 1,732, 43 / 1,732, 16 / 1,746 and 42 / 1,732. The unbounded number of in-flight index loads could amplify retained memory with 4 KiB tails, so this exploratory version is not a safe production candidate. It is distinct from the subsequently tested implementation that limits expanded tails and falls back when all permits are occupied. Logs and artifacts: `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-index-tail-ab-1124/`.
+
+The revised candidate limited expanded tails to 16 per reader and fell back to the original footer/index reads when permits were unavailable. A permit remained held until both metadata reads and the underlying index operation settled, including after caller cancellation. Existing header identity, footer layout, index CRC and checksum-verified legacy fallback checks remained in place. Across the WAL, append, engine and object-reader suites, 236 targeted tests passed; these included large-index fallback, corrupt footer/index, short and offset buffers, stalled peers and cancellation. Storage Checkstyle also passed.
+
+The same fixture ran baseline, limited candidate, candidate, baseline in fresh Brokers. The rebuilt baseline storage artifact was the `7c798...` JAR above; the limited candidate was `358ce057b3402932c1145948ecab61809f4ef5ab14a0d2cb8a7ef88082c7e64e`. Application and plugin storage JAR copies were hash checked and every round validated live/replay contents and nonempty object uploads.
+
+| Run | Produce rounds (records/s) | Median produce | Median replay | Median round p99 ACK (ms) | Median round live-read p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline 1 | 61,969.82; 83,312.46; 85,561.61 | 83,312.46 | 36,426.52 | 2,092.49 | 18,699.72 |
+| Limited 1 | 58,257.19; 80,579.86; 88,676.82 | 80,579.86 | 37,095.36 | 1,996.61 | 17,653.92 |
+| Limited 2 | 59,774.60; 81,249.84; 76,290.14 | 76,290.14 | 36,984.20 | 2,486.32 | 17,268.31 |
+| Baseline 2 | 58,199.28; 82,696.93; 78,750.21 | 78,750.21 | 36,271.52 | 1,972.07 | 17,890.36 |
+
+Paired median Produce changed by -3.28% / -3.12%, replay by +1.84% / +1.96%, and live-read p99 by -5.59% / -3.48%. Whole-run Broker throttled periods / total periods were 214 / 1,772, 191 / 1,744, 190 / 1,756 and 229 / 1,773; client counts were 36 / 1,718, 47 / 1,705, 40 / 1,709 and 52 / 1,740. Given the lower write medians and shared-host variation, these short runs do not establish a favorable overall tradeoff. The production change and experiment-specific tests were withdrawn; the previously retained selected-record decoder was preserved. The patch, tests, workload, runtime hashes and logs are in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-index-tail-bounded-ab-1124/`.
+
+Across the full RF1 recording, restricting monitor events to those whose top frame was `readLocalLocations`, 1,035 waits totaling 15.64 seconds named one of the four `kafka-shared-s3-io-*` threads as the previous monitor owner. The owner name does not reveal that thread's held stack or prove that it held the lock for the entire wait. It motivates measuring concurrent reads, while retaining exclusive protection against reclaim and close.
+
+RF1 Produce windows recorded 3,896 data forces, with mean 1.79 ms and p95 5.93 ms, and 3,614 tail-checkpoint forces, with mean 0.88 ms and p95 2.86 ms. In RF2 `acks=-1`, the respective data-force counts for Brokers 0/1 were 13,924 / 14,298, means 0.89 / 0.87 ms and p95 2.93 / 2.84 ms; tail-checkpoint counts were 13,876 / 14,235, means 0.57 / 0.57 ms and p95 1.98 / 1.84 ms. The same RF2 Produce windows recorded 277 / 377 Fetch selection monitor waits over 1 ms totaling 2.89 / 3.34 seconds on the two Brokers. FileForce events measure call duration, not physical power-loss durability. Different threads and Brokers overlap; these sums are not additive request latency, and the trace does not by itself establish the critical path. The all-force threshold increases instrumentation overhead. Force classification uses stack traces; the trace also recorded remote metadata checkpoint and Kafka metadata-log forces separately.
+
+Across the complete RF2 recordings, 52 / 73 direct Fetch-selection monitor waits on Brokers 0/1, totaling 1.37 / 1.73 seconds, reported `kafka-shared-storage-uploader` as the previous owner. That thread name is consistent with background upload or maintenance, but JFR did not capture its held stack for these events. It is not evidence that concurrent readers can avoid those waits, or that lock time accounts for the `acks=-1` gap.
+
+The same RF2 Produce windows also exposed a distinct serialization point. `jdk.ThreadPark` was enabled with a **10 ms** threshold. Request-handler threads had 418 / 528 recorded parks in `SharedLogSegment.appendToWal` waiting for its WAL future, totaling 7.03 / 8.97 seconds across threads; all of these recorded stacks passed through the leader append branch that holds the recovery write lock. Among the recorded waits, median durations were 13.3 / 13.0 ms and p95 35.9 / 33.8 ms; these percentiles exclude waits below 10 ms. Follower-fetcher threads had 345 / 308 such parks totaling 5.90 / 5.24 seconds. Request-handler threads also had 374 / 341 parks waiting to enter `SharedUnifiedLog.appendAsLeader`'s `remoteRecoveryFence` write lock, totaling 6.23 / 5.81 seconds. These are thresholded, overlapping waiting-thread durations, not a partitioned request-latency budget or proof of the sole bottleneck. In this fixture the async-partition feature was enabled and early ACK disabled; `acks=-1` takes the synchronous append path, and the leader holds the recovery fence while that path waits for WAL durability. The existing nonblocking leader path is explicitly restricted to `acks=1`; its callbacks cannot simply be used to answer `acks=-1` without entering the normal delayed-Produce/ISR/high-watermark checks. This evidence makes an ordered, durable asynchronous append followed by the existing replication acknowledgment a worthwhile next experiment, provided leader changes, ISR changes, timeouts, multi-partition errors, transactions, fencing and recovery are tested first.
+
+AutoMQ 1.3.4 uses an asynchronous response publisher and a composite `ByteBuf` for object range reads, avoiding the SDK `toBytes` accumulation used by our synchronous S3 client. This suggests testing a bounded, independently owned read buffer while retaining our asynchronous API, AWS retry/interrupt behavior, short-read and corruption handling. It does not justify copying AutoMQ's different connection, cache or ACK contract. Detailed event counts, phase markers, analysis scripts, JFR files and hashes are under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-jfr-phase-1124/` and `rf2-jfr-phase-1124/`; both runners exited 0 and removed their namespaces.
+
+### Bounded S3 range response experiment
+
+A candidate used the S3 response Content-Length to read a bounded, at-most-4-MiB range directly into its own array; unexpected, absent or larger lengths used the SDK transformer. It preserved the existing short/overlong response behavior, SDK retry on I/O error and interruption handling. Five focused response tests passed, including a real loopback HTTP connection reset followed by SDK retry; the existing S3 store tests had seven passes and one environment-dependent skip. A synthetic in-memory 1 MiB response allocated approximately 3,146,184 bytes per baseline read and 1,048,784 per candidate read. That probe does not measure network or Broker throughput.
+
+The same real RF1 `acks=1` 2 CPU / 2 GiB, 500,000-record fixture ran baseline, candidate, candidate, baseline in fresh Brokers. The storage JAR remained the `530bee80d8` fix throughout; the verified baseline and candidate S3 plugin JAR hashes were `084457f5b11682d8d290c9163ab47c1795ab34021bd07fb32de97e71326fa0b6` and `97918f0db16e8543016cd52b52bd41e78f2efcd85cc11c26d17cd89cbba360d6`. Each round checked live and replay records and each run uploaded nonempty objects.
+
+| Run | Produce rounds (records/s) | Median produce | Median replay | Median round p99 ACK (ms) | Median round live-read p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline 1 | 57,624.69; 78,247.65; 79,643.56 | 78,247.65 | 35,611.41 | 2,328.36 | 18,292.21 |
+| Candidate 1 | 60,709.42; 81,364.99; 75,160.00 | 75,160.00 | 33,377.35 | 2,343.40 | 20,442.90 |
+| Candidate 2 | 57,577.63; 77,428.11; 85,432.45 | 77,428.11 | 35,455.69 | 2,082.91 | 17,505.18 |
+| Baseline 2 | 60,112.56; 77,433.45; 81,133.44 | 77,433.45 | 34,290.94 | 2,161.61 | 18,919.81 |
+
+Candidate median Produce changed by -3.95% and -0.01%; median replay changed by -6.27% and +3.40%. The direction of the read result changed, and these short shared-host runs do not establish an improvement or exclude a regression. Whole-run Broker throttled periods / total periods were 216 / 1,762, 131 / 1,844, 220 / 1,763 and 198 / 1,812; client counts were 47 / 1,731, 44 / 1,801, 37 / 1,734 and 46 / 1,772. These do not isolate the Produce phase. The production candidate and its candidate-specific tests were withdrawn; the patch, tests, manifests, runtime hashes, logs and data remain in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-s3-range-ab-1124/`.
+
+### Copy only selected WAL records
+
+A separate parallel-WAL candidate decodes an immutable block using the existing borrowed-body decoder and copies only selected DATA payloads into independently owned records before returning them. It still validates the complete block, every record CRC, all groups and every requested location; it retains the existing per-block reader pin, reclaim exclusion, checkpoint, ACK and failure behavior. Replay and reclamation keep their existing decode paths. New NIO/AIO tests overwrite the temporary read buffer after both single and duplicate batch selection and verify the returned records remain intact. They also corrupt an unselected record while recomputing the outer block CRC and check that both read forms reject the record checksum failure. A synthetic writable-buffer probe with three 4 KiB records and one selected record measured about 14,936 allocated bytes per baseline block and 5,584 for the candidate; when all three were selected the corresponding values were 15,048 and 14,272. These are allocation observations for the probe, not throughput measurements.
+
+The same RF1 `acks=1` fixture ran baseline, candidate, candidate, baseline. Both storage JARs were reconstructed from the `530bee80d8` fix JAR by compiling the baseline and candidate codec/coordinator sources with the same Java 25 compiler using `--release 17`, and substituting the resulting class files. All unrelated ZIP entries matched. These are reconstructed test artifacts, not independently built release JARs. Runtime application and plugin storage JAR hashes were checked: baseline `79bb3d75505e3ed56cc6c677fe06387a61de69f54994fcd078cde4618a0fddd6`, candidate `07ea1fe26adf617ead392c764c82e27b0faeb4bcd43781686a49234111631a04`. All rounds checked live/replay records, and all runs uploaded nonempty objects.
+
+After withdrawing the independent lock experiment, the retained source passed 152 focused engine, WAL and tracked-append tests and the local Gradle storage JAR build. The local offline Gradle run used Java 25 and an init-script exclusion for the uncached AWS Netty client; the tested S3 path uses the URLConnection client. This was not a full repository test suite. The resulting JAR SHA-256 was `a912076994d0ed354ca5110ab470d3caf031e9d48f9c5adf3f62f7f872ab38ad`; its `javap -c -p` disassembly for the two changed production classes matched the reconstructed candidate's. The complete JAR files were not byte-identical.
+
+| Run | Produce rounds (records/s) | Median produce | Median replay | Median round p99 ACK (ms) | Median round live-read p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline 1 | 64,673.59; 76,551.60; 84,449.91 | 76,551.60 | 36,831.89 | 2,084.65 | 18,557.36 |
+| Candidate 1 | 60,020.79; 83,703.63; 85,389.91 | 83,703.63 | 38,686.36 | 1,995.16 | 18,411.30 |
+| Candidate 2 | 61,247.36; 82,239.73; 83,783.24 | 82,239.73 | 36,555.76 | 2,044.25 | 17,417.29 |
+| Baseline 2 | 58,068.02; 79,702.48; 85,882.32 | 79,702.48 | 35,282.54 | 1,973.13 | 17,364.62 |
+
+Candidate median Produce changed by +9.34% and +3.18%; median replay changed by +5.04% and +3.61%. Both short paired runs favored the candidate, but shared-node variability and two pairs do not establish a stable long-duration gain. In particular, the phase-separated profile above did not identify WAL decoding as a replay hotspot, so the replay differences cannot be attributed to this change. Whole-run Broker throttled periods / total periods were 193 / 1,819, 199 / 1,739, 188 / 1,735 and 217 / 1,764; client counts were 34 / 1,776, 52 / 1,699, 41 / 1,710 and 40 / 1,728. They do not isolate Produce. The patch, allocation probe, manifests, runtime hashes, logs and raw results are in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-wal-selection-ab-1124/`.
+
+### Selected-record candidate versus AutoMQ, RF1 `acks=1`
+
+The selected-record candidate was then measured in the order AutoMQ, candidate, candidate, AutoMQ with the same single-Broker 2 CPU / 2 GiB fixture, three partitions, 1 KiB records, four producers, 500,000 measured records per round, concurrent live read and replay, and unchanged `linger.ms=5`. Both candidate runs verified runtime application and plugin storage JAR SHA-256 `07ea1fe26adf617ead392c764c82e27b0faeb4bcd43781686a49234111631a04`; their experimental early-ACK counters were nonzero. Every round validated the live and replayed records, and each run uploaded nonempty objects. On this Linux fixture, the sampled AutoMQ WAL descriptor had flags `0140002` including `O_DIRECT`; the candidate NIO WAL descriptor had `0100002` without `O_DIRECT`. Descriptor flags alone do not establish power-loss durability.
+
+| Run | Produce rounds (records/s) | Median produce | Median replay | Median round p99 ACK (ms) | Median round live-read p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AutoMQ 1 | 57,912.73; 87,975.28; 86,048.12 | 86,048.12 | 59,418.90 | 1,929.78 | 9,165.22 |
+| Candidate 1 | 55,983.65; 82,393.16; 86,705.89 | 82,393.16 | 37,015.18 | 1,968.73 | 17,292.57 |
+| Candidate 2 | 58,087.42; 80,015.32; 79,463.09 | 79,463.09 | 36,702.43 | 2,275.21 | 17,608.54 |
+| AutoMQ 2 | 58,394.53; 86,719.23; 93,714.92 | 86,719.23 | 59,166.58 | 1,857.34 | 8,841.96 |
+
+Paired by run number, candidate median Produce was 4.25% and 8.37% lower, and median replay was 37.70% and 37.97% lower. These two short runs do not establish stable write parity or equal durability. At the post-workload listing, the AutoMQ data buckets contained 104 / 107 nonempty objects totaling 1.55 GB each; candidate buckets contained 430 / 431 objects totaling 1.58 GB each. AutoMQ's separate operations buckets are excluded. The formats and object roles differ, and these snapshots are not GET counts or proof of the cause of the read gap. Whole-run Broker throttled periods / total periods were 171 / 1,302, 227 / 1,736, 246 / 1,774 and 146 / 1,297; client counts were 51 / 1,292, 45 / 1,692, 46 / 1,739 and 54 / 1,286. The nodes were shared, and counts do not isolate Produce. Exact workloads, manifests, hashes, logs, Topic descriptions and object listings are in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-selection-automq-pair-1124/`.
+
+### Concurrent maintenance-read experiment
+
+A separate candidate replaced the engine's maintenance monitor with a fair read/write lock. Only the parallel-block WAL with an explicitly capable NIO or AIO backend opted into concurrent reads; all other backends retained serialized access. Reclaim and close still required exclusive access for the entire batch and waited for existing readers. Controlled tests verified reader overlap, fallback serialization, reclaim/close drainage, and actual NIO/AIO backend reads. Along with append and WAL failure/recovery tests, 158 focused tests passed with this candidate. This experiment did not include the selected-record decoder change above.
+
+The same RF1 `acks=1` fixture ran baseline, candidate, candidate, baseline. Both storage JARs were reconstructed from the fix JAR with baseline/candidate engine and backend sources compiled by the same Java 25 compiler using `--release 17`; unrelated ZIP entries matched. These are reconstructed test artifacts. Runtime application and plugin storage JAR hashes were checked: baseline `97b269decac3f273c5cf57a19257f15b1843c21dc0a7f5fba3f7b34667cfb7c4`, candidate `671f7bb682e6464933ca0dba6faa63382e6cf51204d760e4ca13e705fbfbcc56`. Live/replay records and object uploads were validated.
+
+| Run | Produce rounds (records/s) | Median produce | Median replay | Median round p99 ACK (ms) | Median round live-read p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline 1 | 55,327.55; 85,651.97; 77,328.83 | 77,328.83 | 35,193.02 | 2,002.50 | 19,184.34 |
+| Candidate 1 | 58,282.01; 82,623.78; 74,576.60 | 74,576.60 | 36,038.26 | 2,039.11 | 18,036.53 |
+| Candidate 2 | 58,514.37; 79,951.75; 78,763.72 | 78,763.72 | 36,813.03 | 2,313.65 | 17,562.33 |
+| Baseline 2 | 62,135.21; 75,051.94; 84,868.68 | 75,051.94 | 38,127.26 | 2,275.80 | 17,824.49 |
+
+Candidate median Produce changed by -3.56% and +4.95%, while replay changed by +2.40% and -3.45%. Median round live-read p99 fell 5.98% and 1.47%, but the same runs show variable throughput and ACK tails; they do not demonstrate a stable overall benefit or exclude regression. Whole-run Broker throttled periods / total periods were 214 / 1,800, 215 / 1,757, 245 / 1,769 and 236 / 1,734; client counts were 41 / 1,757, 37 / 1,717, 40 / 1,734 and 42 / 1,695. The production lock change and its experiment-specific tests were withdrawn. Patches, test XML, manifests, hashes and raw results are in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-wal-lock-ab-1124/`.
+
+### Next measurements and design candidates
+
+1. **Measure the bounded block readahead candidate end to end.** Compare remote GETs, request latency, peak memory and throughput on the matched k3s workload. The first candidate overlaps one read inside an object and keeps the ordered Fetch and existing validation contracts. Extending its window or crossing object boundaries needs evidence about cache reuse and workload contention. `SharedLogSegment.materializeFetch` also copies multiple batches into a contiguous buffer. A separate scatter/gather experiment would need to preserve `Records` iteration, partial writes, fetch boundaries, buffer ownership and protocol compatibility.
+2. **Bound WAL-read lock hold time without weakening reclamation.** `readLocalLocations` currently holds `walMaintenanceLock` across a batched backend read. The parallel coordinator currently pins one block at a time, so merely dropping the engine lock can let reclamation remove a later block during the same batch. A candidate should define bounded batch pinning, close/fence behavior and current-location revalidation, with deterministic read/reclaim, truncate, failure and shutdown tests before A/B measurement. It must also preserve behavior for other WAL backends.
+3. **Investigate `acks=-1` batching without early responses.** The phase-separated force and thread-park observations identify synchronous WAL waits and recovery-fence contention, but do not isolate their request critical path or replica/high-watermark delay. Add correlated stage measurements; the current parallel-block latency counters are placeholders. Evaluate admitting eligible leader appends without blocking the request handler, but require ordered WAL confirmation before invoking Kafka's existing delayed Produce and ISR/high-watermark checks. Initial min-ISR validation, expiration, leadership changes, partial multi-partition errors, producer sequencing, transactions, follower behavior and fence propagation need explicit tests. The observed 1.21 groups per block is a reason to investigate, not proof that batching is the bottleneck or that waiting longer will help.
+4. **Treat independent per-partition completion as a recovery-format project.** AutoMQ's Stream-ordered callbacks are distinct from its global trim frontier; our current durable tail is checkpointed as a contiguous global prefix. Removing that dependency needs a recoverable, versioned scan window and authoritative partition/epoch reconciliation first. It cannot be implemented safely by completing a durable future before the current checkpoint.
+
+### Bounded same-object DataBlock readahead
+
+The November 29 candidate applies the cache-capacity and in-flight admission ideas from the pinned AutoMQ `StreamReader` independently. It uses the verified KSO2 index to start at most one adjacent block while waiting on the current block. Both blocks must belong to the same object, partition and leader epoch. The next block must start within the selected range of a Fetch served entirely from remote storage. Single-batch and mixed WAL/remote Fetches use the existing demand path. Readahead competes for the eight existing session permits. Each admitted session may retain up to 1 MiB of additional encoded block payload, separate from the request LRU. The permit stays held until the extra read settles. [AutoMQ StreamReader source](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/cache/blockcache/StreamReader.java#L611-L649)
+
+Demand reads still confirm the exact logical range, epoch and length before consulting the index. KSO2 block and batch validation remain required, and all Range GETs use the original fence and physical-read tracking. Demand can adopt the prefetched buffer or retry via the ordinary read path if speculation fails. In this first prototype prefetches were private until a demand adopted them, so separate Fetches could duplicate speculative GETs on the same block. The controlled experiment below uses one Fetch at a time and cannot measure that risk.
+
+The local Gradle run passed 237 targeted tests with one pre-existing disabled remote-truncation test. A second run passed all 36 object-reader tests after strengthening the pending-read failure case. Storage Checkstyle passed. Parallel execution exhausted workstation disk space, so the successful runs used one worker and one test fork. The new tests verify overlap in the engine's Fetch path, offset order, reuse of the second block, retry after a failed speculative read and drain after an object fence.
+
+The Linux probe used the real engine, KSO2 packer and reader with an in-memory store that delayed each data-block response by 4 or 10 ms. It kept the index cache on, disabled the shared DataBlock cache and measured one Fetch at a time. Each JVM performed 30 warm-up requests followed by 160 measured requests, each returning and validating 16 batches totaling 1,040,000 bytes. The order was baseline, candidate, candidate, baseline. The table pairs the first two and last two JVMs respectively.
+
+| Blocks per Fetch | Injected delay per block | Baseline p50, ms | Candidate p50, ms | Data-block GETs per run |
+| ---: | ---: | ---: | ---: | ---: |
+| 3 | 4 ms | 13.263 / 13.222 | 9.010 / 9.029 | 480 in each variant |
+| 3 | 10 ms | 31.375 / 31.261 | 21.005 / 21.025 | 480 in each variant |
+| 1 | 4 ms | 4.869 / 4.799 | 4.851 / 4.888 | 160 in each variant |
+
+The three-block candidate had at most two scheduled data-block GETs in flight versus one for the baseline. Both one-block variants peaked at one. These fixed-delay results measure overlap on the selected read shape. Broker throughput, MinIO latency, shared-cache behavior and cross-Fetch contention still require the cluster comparison. Probe source, raw p50/p95 results and regression logs are stored with the fixture.
+
+The matched RF1 `acks=1` fixture was prepared with the previous selected-record WAL base and identical producer, client and 2 CPU / 2 GiB Broker settings. Both storage test JARs were rebuilt with the same Java 25 compiler and `--release 17`. Modified ZIP entries were limited to the engine, reader and block-cache classes and their nested classes. The baseline SHA-256 is `e25070fcb9f86bbf85de160312c896df01d23e19fb19d29e6cfadf22def27e2f` and the candidate SHA-256 is `87684dfd97df117cbf6ac4d0127e3887d63f88e0f0430c5cdc073cb7d80c86a7`. Kubelet rejected MinIO because all four CPU cores on the target node were already requested by other workloads. The runner exited 1 before creating a Kafka Broker and removed the namespace. There is no new RF1 or RF2 throughput result for this candidate. The fixture and startup evidence are at `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-fetch-readahead-ab-1129/`.
+
+### Concurrent cold Fetches to the same blocks
+
+A follow-up Linux probe ran the same two JARs in baseline, candidate, candidate, baseline order. One or eight simultaneous Fetches requested the same 16 batches across three blocks. The shared DataBlock cache used its default capacity and started cold for each round. A delayed in-memory store completed each block GET after 25 ms and all returned payloads were checked byte for byte. Each variant and concurrency combination ran in two JVMs with 20 measured rounds each.
+
+| Concurrent Fetches | Baseline block GETs per round | Prefetch block GETs per round | Baseline / prefetch p50 to complete all Fetches |
+| ---: | ---: | ---: | --- |
+| 1 | 3 | 3 | 77.34 / 77.62 ms vs. 52.09 / 52.35 ms |
+| 8 | 3 | 10 | 77.50 / 77.44 ms vs. 52.67 / 52.84 ms |
+
+Every measured eight-Fetch round showed the same GET count within its variant. Demand reads share an in-flight block via the DataBlock cache. The candidate checks this cache before launching prefetch, but keeps each prefetch private until demand arrives. As a result, concurrent Fetches can each launch a GET for the same next block. The fixed-delay store has no bandwidth or connection contention, so the lower latency does not quantify the tradeoff on MinIO. This observation motivated sharing demand and speculative reads for identical immutable block keys in the revised candidate below. A reader still needs its own logical and physical lifetime protection as applicable, and a cancelled caller must leave the shared transfer available to others. The controlled probe should retain the latency overlap while returning to three GETs, before RF1 Broker comparisons with MinIO and AutoMQ. Probe source and raw Linux results are kept with the RF1 fixture above.
+
+### Coalesced speculative and demand block reads
+
+The revised reader shares the physical GET for an immutable object descriptor and DataBlock index entry across Fetches. Ordinary reads stay discoverable until their I/O settles, including when their LRU entry is evicted or the shared cache is disabled. Each of the eight admitted sessions can pin at most one speculative block of up to 1 MiB. A demand reader joins the transfer with an independent future and its own logical read lease. A failed speculative transfer is removed before readers retry. An open reader can retry even if the Fetch that initiated prefetch has already closed. The physical range-read fence and block and batch validation apply on both attempts.
+
+The same Linux probe used a fixed 25 ms delay and ran the variants in the order baseline, original prefetch, coalesced, coalesced, original prefetch, baseline. Each concurrency setting had two independent JVMs per variant and 20 measured rounds per JVM. The values below are for eight concurrent cold Fetches. Each Fetch validated 16 batches byte for byte.
+
+| Reader | Physical DataBlock GETs per round | p50 to complete all eight Fetches, ms |
+| --- | ---: | ---: |
+| Demand only | 3 | 77.69 / 77.57 |
+| Original private prefetch | 10 | 52.80 / 52.43 |
+| Coalesced prefetch | 3 | 52.20 / 52.91 |
+
+The GET counts held in every measured round. At one Fetch, all variants issued three GETs. Demand-only p50 was 77.51 / 77.74 ms and coalesced prefetch p50 was 52.22 / 52.30 ms. The in-memory store schedules completions independently of bytes and connection use. These results establish coalescing and overlap for this access pattern. Broker throughput and the effect on MinIO load require the matched cluster run.
+
+Rechecking the historical three replay windows of the MinIO trace in `rf1-fetchblocks-1124` found 753 / 750 / 749 HTTP 206 GETs with response sizes above 4 KiB and at most 1 MiB, plus 3 / 12 / 21 smaller responses. None exceeded the candidate's 1 MiB cap. The trace does not identify Fetch membership, adjacency within an object or whether a demand was already cached, so it cannot predict the fraction of Fetches that will benefit.
+
+The coalesced storage JAR SHA-256 is `717464c136dc23213fcd30d8774f22e9d3c6eb70b25912f1f815473f3f4b10c7`. All 590 ZIP entries outside the reader and DataBlock cache classes matched the original prefetch JAR byte for byte. The target k3s Broker/MinIO node had all 4 CPU cores requested at the capacity check, so there is no new RF1 comparison with AutoMQ or RF2 comparison with native Kafka for this build. The probe, JAR, test log and historical trace summary are stored in `rf1-fetch-coalesced-1129` beside the earlier k3s fixture.
+
+The exact candidate JAR on Linux and the Gradle source build each passed 241 of 242 targeted tests across 13 classes. The existing remote-truncation/reopen test is disabled pending a durable truncation fence. Storage Checkstyle passed. An intermediate Linux run exposed a race in the existing reclaim-hint test. The append future may wake the test before the completion thread marks the block published for reclaim. The test now waits for the first policy inspection, asserting zero bytes reclaimed on every attempt. It then verifies the same read counts and policy, checksum and head-advance assertions. Both NIO and AIO cases passed 50 further repetitions each. No production WAL change was needed for this race.
+
+The RF1 AutoMQ pair, RF2 `acks=1` candidate runs and RF2 `acks=-1` native Kafka pair each have a separate prepared fixture using the same measured client source as the previous comparison and an updated runtime JAR hash check. The RF2 native comparison uses the ordinary log path in the same distribution and configures min ISR 2 on both sides.
+
 ## Streaming upload part serialization
 
 The previously captured RF1 JFR showed allocations for both `SharedObjectPacker` DataBlocks and the upload part that receives them. AutoMQ's `ObjectWriter` assembles already encoded DataBlocks as components of an upload part. Candidate `3a18ea55ad` adapted the idea to this implementation's contiguous `ByteBuffer` interface: when a complete DataBlock fit in the current part, it was serialized directly into a bounded slice of that part; a block crossing a part boundary retained the previous temporary-chunk path. WAL reads, object format, metadata and CRC calculation remained in place. This production change was subsequently withdrawn after the RF1 comparisons below.
@@ -226,3 +482,532 @@ Two sequential RF1 NIO A/B comparisons then ran on the same four-core k3s node, 
 | Candidate then baseline | 53,154.69; 71,698.84; 78,747.98 | 48,589.36; 69,470.28; 74,227.94 | -3.11% | 971.145 / 1,193.715 | 3,051.521 / 3,799.794 |
 
 Client cgroup throttling occurred in 5 of 759 and 5 of 770 periods in the first baseline/candidate runs, and 9 of 785 and 3 of 731 periods in the reverse candidate/baseline runs; these are whole-run counts, not Produce-only time. Object-store listings confirmed actual uploads: the reverse runs listed 130 candidate objects and 129 baseline objects, all below the 16 MiB part size; earlier snapshots also showed active uploads. The same candidate's median varied from 50,079.70 to 69,470.28, so these short sequential comparisons do not prove a stable regression or its cause. Both comparisons nevertheless showed lower candidate medians, with worse tail latency in the reverse run. Following the performance-first requirement, the production optimization was withdrawn; the byte-compatibility golden test and this evidence remain. These two-core-client runs are not directly comparable with the historical AutoMQ run using a different client resource limit and Broker topology. Evidence is retained in `rf1-part-2cpu-base.f38ctztp`, `rf1-part-2cpu-new.7em5a7x5`, `rf1-part-repeat-new.wfvt8wsf` and `rf1-part-repeat-base.5x85mu8v` under the same remote evidence directory.
+
+### RF1 checkpoint cost during remote replay
+
+The three replay windows in the November 24 Linux RF1 JFR contained 194 Java execution samples. Of these, 77 included `SharedStorageEngine.reclaimCheckpointedWal`. In 76 samples the same stack also contained either flattening the durable checkpoint or restoring its references into a fresh remote index. Two Java samples contained the Kafka network `ByteBufferSend.writeTo` path. These are sampled stacks across broker threads. The counts do not measure request wall time. Recorded checkpoint file-force events in those windows totaled 77 ms. There were seven execution samples in remote DataBlock decoding. Overlapping stack categories and the recording thresholds limit these comparisons.
+
+AutoMQ 1.3.4 queues upload commits and passes the confirmed offset of the completed cache block to WAL trim. Our reclaim operation still needs the partition, offset range, epoch, payload length and CRC32C of each eligible WAL batch. The local checkpoint already publishes an immutable partition/range map after file force, atomic replacement and directory flush. The candidate pins that map for one reclaim pass and applies the existing checks directly. Newly published checkpoint generations become eligible on subsequent passes. [AutoMQ ordered upload commit and WAL trim](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/S3Storage.java#L828-L847)
+
+A Linux JVM probe used the parallel-block NIO WAL, 23,625 durably checkpointed ranges over three partitions and an uncovered head batch. Each fresh process warmed up five calls and timed 25 calls to the production reclaim entry point. Every call kept the head local. Adding its exact matching COMMIT at the end checkpointed and reclaimed the batch.
+
+| Linux run in execution order | Median wall time per poll | Median caller CPU | Median caller allocation |
+| --- | ---: | ---: | ---: |
+| Existing rebuild, first | 20.84 ms | 20.03 ms | 7,457,904 B |
+| Pinned snapshot, first | 17.21 µs | 18.58 µs | 520 B |
+| Pinned snapshot, second | 17.00 µs | 18.32 µs | 520 B |
+| Existing rebuild, second | 22.51 ms | 21.61 ms | 8,456,328 B |
+
+The staged storage JAR SHA-256 is `f131e4274b439fee0f47e95e43666ab9e55711616e18e8e49c3cd28c94db3702`. The existing RF1 coalesced-reader JAR is the control. The Linux candidate JAR and the local Gradle build each passed 234 tests in nine targeted suites. A new regression test pins an old checkpoint generation, forces the next checkpoint write to fail, then retries and verifies the generation visible to each reader. Storage Checkstyle passed.
+
+A separate macOS diagnostic used a real KRaft broker and Kafka Consumer, 24 synthetic KSO2 objects, three partitions, 90,720 one-KiB records, and 8 ms of injected latency per DataBlock. Grouped heap writes to the local socket were expensive on this host. Limiting the send window to 64 KiB measured 27,531 / 27,197 records/s against 13,931 / 13,876 for the existing send path. A separate cached-index lookahead across object boundaries brought peak in-flight DataBlock GETs from one to two at the same 144 GETs per measured replay. Its final control run overlapped local build activity. A second four-process run without the local build measured 13,483 / 13,444 records/s for the existing reader and 14,610 / 14,639 for the cached-index lookahead. GET counts stayed at 144 per measured replay. The lookahead JAR passed 236 targeted Linux tests, including warm/cold index and object-fence cases. Both prototypes were kept outside the checkpoint candidate. Linux profiling and the exact-candidate cluster comparison determine which changes warrant adoption.
+
+#### Matched RF1 comparison on the split k3s placement
+
+Both products ran sequentially on node 239 with one Broker, RF1, min ISR 1, a 2 CPU / 2 GiB cgroup, Java 17.0.15 and a 512 MiB to 1 GiB heap. MinIO and the separate benchmark client ran on node 217. The first placement on node 165 had insufficient requested CPU available. This topology moved object traffic across nodes and shared the MinIO host with the client. The nodes also served other workloads. Compare rows within this placement.
+
+The original client used four producer threads, three partitions, 1 KiB values, `acks=1`, `linger.ms=5`, a 65,536-byte batch limit and no compression. Each run measured three rounds of 500,000 records, with a concurrent live reader and a 5,000-record write overlapping replay. Topic descriptions, actual cgroup limits, artifact hashes, WAL activity and nonempty object listings were collected. Both candidate processes admitted experimental early ACKs. A producer response can precede local durability in this configuration.
+
+| Run order | Produce rounds (records/s) | Median produce | Median replay | Median ACK p99 (ms) | Median live-read p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AutoMQ 1 | 47,002.35, 57,486.92, 63,249.17 | 57,486.92 | 49,322.34 | 2,872.80 | 10,934.72 |
+| Checkpoint candidate 1 | 56,956.25, 63,059.42, 66,332.71 | 63,059.42 | 27,985.18 | 2,387.55 | 24,197.61 |
+| Checkpoint candidate 2 | 56,792.99, 60,707.12, 64,415.19 | 60,707.12 | 26,564.67 | 2,394.40 | 22,923.28 |
+| AutoMQ 2 | 50,513.88, 62,039.82, 67,370.39 | 62,039.82 | 51,172.86 | 2,753.60 | 12,203.96 |
+
+Compared by adjacent pairs, candidate produce changed by +9.69% and −2.15%. Candidate replay was 43.26% and 48.09% lower. Matching the paired AutoMQ replay rates from these candidate rates would require gains of 76.24% and 92.64%. Whole-run throttled periods / total periods on the Broker were 232/1,465, 336/2,067, 341/2,089 and 189/1,457 in run order. The runner completed with exit code 0 and removed its namespace. Raw results are under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-checkpoint-automq-split-1129`.
+
+The follow-up prepared three storage JARs in forward and reverse order with the same phase-marked client and JFR settings. The third JAR adds the cached-index cross-object lookahead. After the AutoMQ comparison, the Broker node had 110m of its 4,000m CPU available for new requests. Kubernetes reported insufficient CPU for the 250m Broker request during the six-minute readiness wait. The job timed out before the first Broker started. The checkpoint-only gain in end-to-end throughput and the Linux throughput effect of the cross-object prototype both remain unmeasured against their immediate controls. The queued fixture, prototype source patch and Linux test log are in `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-reclaim-read-jfr-1129`.
+
+### RF1 sequential remote Fetch read-ahead
+
+In the earlier Linux replay recording, 49 of 194 Java execution samples included an S3 range read and seven included remote block decoding. The immutable checkpoint used in the control already removes the earlier reclaim index rebuild. The three replay windows also contained 341 recorded parks inside `awaitRemote`, totaling 7.86 s across threads, and 2,471 S3 range-read socket events totaling 11.79 s. These overlapping durations cannot be added as a fraction of replay wall time. The following experiment isolates the latency of waiting for a committed remote block in the next Fetch. It makes no changes to the producer, WAL append and force ordering, checkpoint publication or ACK point.
+
+AutoMQ 1.3.4 keeps a read position and a bounded prefetch window for a stream. Our reader tracks up to 1,024 partitions. After two sufficiently large, adjacent remote Fetches in the same epoch it looks up the next COMMITTED batch in a cached index. A Fetch can issue up to two future block reads, each at most 1 MiB. A reader can have four of these GETs outstanding across all partitions. The shared byte-bounded cache coalesces them with demand reads. A future Fetch still selects and validates its own batch and acquires a logical read lease. Tests cover the object fence, transport failure and retry, seeks, epoch changes, disabled/small caches, cold indexes, the two-block limit, and demand reads with all four speculative permits occupied. [AutoMQ StreamReader read-ahead and capacity checks](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/cache/blockcache/StreamReader.java#L603-L655)
+
+#### Controlled replay
+
+The macOS fixture used Java 25 with two active processor threads, three partitions, 24 production KSO2 objects, 90,720 uncompressed 1 KiB records and a 1 MiB per-partition Fetch. A 64 MiB data cache cannot hold the scan. Each measured replay read exactly 144 blocks and 93,844,224 data bytes. The engine fixture checked every offset, value header and Kafka batch CRC. The KRaft broker fixture checked every consumed offset and value header over a local socket. The KRaft test preloaded committed metadata and did not run a producer or MinIO. Each cell below is a process median of three measured scans, except for five warm-cache scans and one first-use scan per process. A and B denote the control and candidate in execution order.
+
+| Scenario (records/s) | A first | B first | B second | A second | Adjacent-pair changes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Engine, cold data and warm indexes | 38,091 | 74,094 | 73,754 | 37,958 | +94.5% / +94.3% |
+| KRaft and KafkaConsumer, cold data and warm indexes | 11,934 | 15,059 | 14,998 | 12,346 | +26.2% / +21.5% |
+| Engine, 128 MiB warm data cache | 3,597,401 | 4,024,666 | 4,392,591 | 4,440,320 | +11.9% / -1.1% |
+| First scan, cold data and indexes | 33,177 | 42,369 | 42,554 | 31,529 | +27.7% / +35.0% |
+
+Data GETs had 8 ms of fixed latency on a single shared 100 MiB/s link. Metadata completed immediately in the warm-index runs. The first-use scan applied the same latency and bandwidth to its 72 metadata GETs. The warm-cache runs had zero GETs. With one GET at a time the time lower bound for the data alone is 144 × 8 ms + 93,844,224 B / (100 MiB/s), or 2.047 s for at most 44,319 records/s. The transfer alone takes 0.895 s, an upper bound of 101,367 records/s when all latency can be hidden. The model allows simultaneous transfer requests but serializes their bytes. The cold-data engine observed a peak of five outstanding data GETs on the candidate and one on the control. These figures describe a sequential scan with specified latency and bandwidth. Broker scheduling, uploader contention, ACKs, consumer processing and the real network all affect the cluster result.
+
+In a separate two-scan JFR of the candidate on the macOS KRaft fixture, 1,257 of 1,507 Java execution samples contained `ByteBufferSend.writeTo`, and 13 contained remote block decoding. The older Linux recording had only two of 194 samples in the send path. Platform and traffic differences prevent attributing the Linux gap to the local socket copy.
+
+The exact staged Java 17 storage JAR is `6fe2ede484ef0e0a9249a2d532e1b56e7d62e1de474b4135711b620b5e4c2987`. Nine focused suites passed all 239 tests against that JAR. The Gradle storage test run also passed all 239, along with storage main and test Checkstyle. The control JAR is the checkpoint candidate `f131e4274b439fee0f47e95e43666ab9e55711616e18e8e49c3cd28c94db3702`.
+
+#### Object size and first-use replay
+
+Both completed checkpoint baseline runs listed 432 nonempty candidate objects with a median size of 4,171,280 B. Each paired AutoMQ run listed 105 objects with a median size of about 19,814,390 B. Total listed bytes were 1.577 GB for each candidate run and 1.548 GB for each AutoMQ run. The candidate benchmark explicitly set `shared.storage.object.target.bytes=4194304` and `shared.storage.s3.io.threads=4`. The shipped object target is 32 MiB.
+
+A second controlled transport fixture capped active GET service at four workers and charged the fixed latency and shared bandwidth to both metadata and data. The table shows two fresh candidate processes per layout. The first scan in each process started with empty caches. Two later scans shared only cached indexes, as the full 93.8 MB of data exceeded the 64 MiB data cache. Logical records, offsets, data block target, consumer Fetch size, CPU settings and link model stayed fixed. Repacking changed block boundaries.
+
+| Candidate pack layout | Data / metadata GETs on first scan | First scans (records/s) | Warm-index process medians (records/s) |
+| --- | ---: | ---: | ---: |
+| 24 objects, 20 Kafka batches per partition per object | 144 / 72 | 43,602 / 43,425 | 75,384 / 74,926 |
+| 5 objects, 96 Kafka batches per partition per object | 90 / 15 | 74,463 / 74,271 | 94,108 / 94,270 |
+
+AutoMQ's reader estimates a small tail range from the object size, reads the index and footer together, and retries with the exact index position if required. KSO2 verifies the object ID in the header and the footer bounds, then fetches and verifies the index. The header and footer GETs overlap. On a cold scan each new KSO2 object therefore adds three metadata GETs and two dependent network steps before the first data GET. [AutoMQ ObjectReader metadata loading](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/ObjectReader.java#L153-L182)
+
+With larger objects the data transfer changed from 93,844,224 B to 93,841,200 B. Fewer index loads and fewer partially filled terminal blocks account for the reduced GET counts. This isolates packing on a fixed dataset. On a live broker the time and pressure policies can seal smaller objects, and larger uploads also consume memory, S3 workers and network bandwidth.
+
+#### RF1 k3s runs with sequential read-ahead
+
+Both comparisons used the preceding split placement, producer and concurrent workload. The scheduler initially rejected the 250m Broker CPU request on node 239. A slot opened during the readiness wait. Each independent comparison ran AutoMQ, candidate, candidate, AutoMQ, with three measured rounds of 500,000 records per process. Both products and the client had a 2 CPU / 2 GiB cgroup, with Java 17 on the broker. Node 217 ran MinIO and the separate client. Object size is the candidate upload target. Each rate is a process median, and each change uses the adjacent AutoMQ run as its denominator. Candidate early ACK was enabled and counted in every process. It allows an ACK before local WAL durability.
+
+| Candidate target / pair | Write AutoMQ / candidate (records/s) | Write change | Replay AutoMQ / candidate (records/s) | Replay change | Live p99 AutoMQ / candidate (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 MiB / 1 | 60,618 / 61,654 | +1.71% | 44,967 / 39,885 | -11.30% | 11.82 / 20.31 |
+| 4 MiB / 2 | 61,311 / 63,622 | +3.77% | 43,890 / 39,884 | -9.13% | 12.76 / 21.34 |
+| 20 MiB / 1 | 58,825 / 49,325 | -16.15% | 47,753 / 34,174 | -28.44% | 11.56 / 18.61 |
+| 20 MiB / 2 | 59,537 / 50,723 | -14.80% | 44,693 / 40,596 | -9.17% | 12.17 / 18.36 |
+
+The 4 MiB run mounted storage JAR `400ba771aa9fdea30b13bdad95585feef4cdec43583cb9cfd1908c65f17dd93e`. The 20 MiB run mounted `6fe2ede484ef0e0a9249a2d532e1b56e7d62e1de474b4135711b620b5e4c2987`, which extracts the read-position and cached-index checks into helpers. Both application and plugin JAR hashes were verified. The uploader target was the only benchmark configuration change between the two comparisons. The comparisons ran sequentially on shared nodes. Their rates also reflect changes in host contention.
+
+At 4 MiB, nonempty object counts (median object bytes in decimal MB) in run order were 105 (19.81 MB), 432 (4.17 MB), 431 (4.17 MB), 103 (19.81 MB). Broker throttled/total periods were 217/1495, 340/1832, 335/1838, 153/1549. Early ACK admissions for the two candidate processes were 33073, 33114.
+
+At 20 MiB, nonempty object counts (median object bytes in decimal MB) in run order were 105 (19.81 MB), 135 (20.92 MB), 131 (20.92 MB), 105 (19.81 MB). Broker throttled/total periods were 178/1473, 328/1944, 313/1797, 237/1519. Early ACK admissions for the two candidate processes were 33141, 33074.
+
+The two run directories on the k3s coordinator are `rf1-sequential-automq-1129` and `rf1-sequential-large-automq-1129` under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9`. They contain per-round rates and latencies, pod descriptions, CPU statistics, object listings, artifact hashes and cleanup status. The exact local probes and raw logs are archived in the sibling `rf1-sequential-verified-1129/probes` directory.
+
+At 4 MiB the two candidate Brokers peaked at 1,390 and 1,397 MiB in periodic Kubernetes working-set samples. At 20 MiB they peaked at 1,848 and 1,841 MiB. The 20 MiB candidates still produced 57/135 and 53/131 objects below 512 KiB. Those small objects held only 0.63% of the data bytes in each run. After the last measured round, an index-only sample verified CRC32C on eight KSO2 indexes from the first 20 MiB run. The objects sampled at the 10th, 25th and 40th size percentiles each contained three blocks across three partitions. Those sampled at the 50th through 99th percentiles contained 21 blocks across three partitions. The controlled five-object fixture had no such small objects or concurrent uploads. The cluster result favors the 4 MiB test setting under this workload. These observations do not isolate a single cause of the larger target's write rate or memory use.
+
+#### Linux replay and S3 response allocation
+
+A separate k3s diagnostic used identical JFR settings on both candidate-line runs, a phase-marked client and a trace of ranged GETs on the dedicated MinIO. It ran the read-ahead JAR first and the previous checkpoint JAR second, both at 4 MiB with experimental early ACK. Their median replay rates were 39,521 and 24,955 records/s (+58.4% in this run order). The three read-ahead replay windows contained 750–753 GET responses over 4 KiB and 6–9 smaller responses each. Each transferred about 521 MB in its larger responses. The control had 747–753 larger responses and 6–12 smaller ones. The read-ahead and control recordings captured 293 and 1,306 parks in `awaitRemote`, totaling 6.55 and 26.06 seconds across threads. These are recorded thread wait durations. The independent runs and tracing overhead limit extrapolation.
+
+On read-ahead, 158 of 260 replay CPU samples included the S3 range path. The hottest leaf, `ByteArrayOutputStream.toByteArray`, accounted for 43 samples. Remote block decoding was present in eight samples and WAL reclaim in one. Recorded FileForce durations on the checkpoint and ring commit paths totaled 33 ms and 37 ms respectively. In the live-consumer drain window the recorder did capture maintenance-monitor contention. It attributed 8.45 s of monitor waiting to stacks containing `readLocalLocations` and 0.16 s to stacks containing `readSelectedLocalBatches`. Such threads can overlap. The MinIO trace also recorded 333–348 small GET responses per drain window, compared with 6–9 per replay. The live p99 metric measures elapsed time from a producer send to delivery of that record to the live consumer.
+
+The SDK on node 239 was AWS Java SDK 2.54.3. Its synchronous byte response transformer grows a `ByteArrayOutputStream` while consuming the HTTP body and copies it once more in `toByteArray()`. Of 7.47 GB of sampled allocation weight in the three replay windows, 4.99 GB included the SDK's `IoUtils.toByteArray` stack. JFR allocation weights are estimates. A candidate transformer preallocates a fresh array per SDK attempt when the requested and advertised lengths match and are at most 1 MiB. It consumes the complete body and returns an independently owned read-only buffer. Unknown, mismatched and larger declared lengths use the SDK byte transformer. A body I/O failure retains the SDK's retryable classification. Tests cover short and oversized bodies, absent and incorrect headers, oversized advertised ranges, payload ownership and read failures.
+
+A macOS Java 25 experiment replayed the 761 actual HTTP body lengths from the first Linux replay window into the SDK transformer and the candidate transformer, with identical input bytes and CRC32C validation. Each process discarded its first pass and measured four passes of 521,448,380 B each. In original, candidate, candidate, original order the process medians were 126.0, 88.7, 86.6 and 130.7 ms. Caller-thread allocation fell from 1,698,969,240 to 527,897,584 B per pass (3.258 to 1.012 allocated bytes per input byte). This test excludes HTTP transport. The storage JAR remains `6fe2ede484ef0e0a9249a2d532e1b56e7d62e1de474b4135711b620b5e4c2987`; the original and candidate S3 plugin JARs are `084457f5b11682d8d290c9163ab47c1795ab34021bd07fb32de97e71326fa0b6` and `2b47cf15ee67abc59b323e19e52f2deeb919e3d0b3bdfe513eb61bf6c93ed7e3`.
+
+For direct maintenance-monitor stalls in that read-ahead recording, `selectStoredBatches` during Produce had 52 waits (2.36 s total) whose previous owner was an S3 I/O worker and 13 (0.93 s) whose previous owner was the uploader. During live drain, `readLocalLocations` had 699 waits (7.49 s) whose previous owner was an S3 I/O worker. The previous-owner field identifies the thread that released the monitor. It gives no stack for the holder. These waits warrant separate investigation for live delivery; remote GETs dominated the replay path measured above.
+
+#### RF1 with the default ACK policy
+
+Both comparisons below disabled the candidate's experimental early ACK. Every candidate used the verified read-ahead storage JAR, the 4 MiB upload target and four S3 I/O workers. The first comparison used the original S3 plugin. The second used the candidate range transformer. Each ran AutoMQ, candidate, candidate, AutoMQ, with fresh brokers and topics in a dedicated namespace. Both products used the same JVM settings, producer settings, split placement and hard resource limits. Each row compares the median of three 500,000-record rounds per process.
+
+| S3 plugin / pair | Write AutoMQ / candidate (records/s) | Change | Replay AutoMQ / candidate (records/s) | Change | ACK p99 AutoMQ / candidate (s) | Live delivery p99 AutoMQ / candidate (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original / 1 | 61,595 / 43,381 | -29.57% | 42,689 / 33,363 | -21.85% | 2.49 / 3.39 | 11.91 / 20.61 |
+| Original / 2 | 61,302 / 42,569 | -30.56% | 45,386 / 38,028 | -16.21% | 2.57 / 3.40 | 12.83 / 19.61 |
+| Range transformer / 1 | 61,066 / 49,539 | -18.88% | 46,148 / 40,025 | -13.27% | 2.57 / 2.93 | 11.89 / 18.01 |
+| Range transformer / 2 | 57,464 / 45,846 | -20.22% | 49,564 / 39,044 | -21.22% | 2.56 / 3.01 | 11.13 / 19.11 |
+
+All four candidate processes recorded zero early ACK admissions and nonzero WAL block and block-group counts. The S3 JAR was hash-checked on the application and plugin classpaths in both range-transformer processes. The paired measurements compare each process with AutoMQ on shared hardware. Time-varying contention limits causal comparisons between the two separate plugin runs.
+
+For the range transformer, reaching the adjacent AutoMQ rates would require another 23.3% and 25.3% in write throughput and 15.3% and 26.9% in replay throughput. Broker throttled periods / total periods in run order were 199/1,522, 362/2,018, 371/2,044 and 208/1,566. Peak sampled broker working sets were 1,317, 1,839, 1,318 and 1,314 MiB. All twelve formal rounds passed the live and replay record checks. The candidate also passed seven byte-for-byte range checks against real MinIO, including zero bytes and both sides of the 1 MiB fast-path limit, and returned the expected missing-object error after deletion. The six local S3 suites passed 27 tests with three endpoint-dependent skips.
+
+#### Where the default-ACK candidate spends time
+
+A fifth process used the exact candidate with the same workload, plus JFR and MinIO tracing. Its rates are excluded from the comparison table. During the three Produce windows the WAL workers performed 5,164 data forces (6.98 s cumulative, p95 3.40 ms) and the checkpoint coordinator performed 4,977 tail forces (3.48 s, p95 1.64 ms). Remote-object checkpoint file and directory forces together took 0.72 s. In the two unprofiled candidate runs, 14,257 and 14,211 completed WAL blocks generated 14,042 and 13,947 durability batches, respectively. Each tail checkpoint covered about 1.02 blocks, or 2.36–2.37 atomic append groups on average. This makes combining more ready, contiguous blocks per durable checkpoint a concrete write experiment. Recovery must still find every acknowledged group after a crash, including at wrap, and a failed data or checkpoint force must fence subsequent confirmations.
+
+During Produce, threads waiting to enter `readLocalLocations` accumulated 23.68 s of monitor wait and threads entering `selectStoredBatches` accumulated 3.36 s. For 16.69 s of the former and 2.23 s of the latter, JFR recorded an S3 I/O worker as the previous owner. The live-consumer drain added 3.23 s at `readLocalLocations`. These durations overlap across threads. Identifying the holder's critical section and distinguishing reclaim, selected reads and upload completion requires holder-side measurements.
+
+During each replay the broker fetched about 521 MB in 753 larger GETs. MinIO service p95 for these GETs was 24.1–33.9 ms across rounds. Of 242 replay CPU samples, 134 included the S3 range path and 12 included block decoding. The recorder sampled 3.91 GB of allocation weight, including 1.59 GB for the new S3 range buffers and 1.53 GB under `SharedLogSegment.materializeFetch`, which copies multi-batch output into a contiguous Kafka response. The old SDK `IoUtils.toByteArray` stack had zero allocation samples in these windows. Preserving owned batch boundaries through the multi-batch Fetch response is a candidate for the next controlled read experiment. The earlier original-plugin profile used experimental early ACK. The matched in-memory body-length experiment above isolates the transformer allocation effect.
+
+The coordinator retains the original-plugin comparison in `rf1-sequential-default-ack-1129` and the final comparison, trace and smoke test in `rf1-s3-range-default-1129`, under the same evidence root as the preceding runs. Both runners exited successfully and both namespaces were removed.
+
+### RF1 checkpoint writes and upload reads under the default ACK policy
+
+The earlier diagnostic recorded 5,164 data force completions during Produce. Grouping that fixed timestamp sequence into windows starting at the first completion yields 5,141 cohorts at 250 µs, 4,522 at 1 ms, and 3,939 at 2 ms. This calculation only describes completion spacing. Delaying forces affects the future arrival sequence, and an in-flight data write is only eligible after it has completed. A local closed-loop probe with 12 outstanding 48 KiB groups and a serialized 500 µs simulated force also found that increasing the fixed WAL seal delay from 1 ms to 2–4 ms reduced checkpoint counts and lowered group throughput. Rates with real macOS forces varied. The broker fixture retains the existing 1 ms seal delay.
+
+The 4 KiB banked checkpoint candidate writes the three images of the inactive bank in one positional write. A reusable direct buffer contains the same three separately checksummed sectors, including their zero-filled padding. Partial backend writes continue at the next byte. The data force and later bank force retain their ordering. Legacy and windowed checkpoint transitions use their existing write paths.
+
+The controlled checkpoint probe alternated old, new, new, old in fresh local processes. Each made 40,000 alternating head and tail advances in a real file with calls to force counted. With the physical forces stubbed, checkpoint time was 5.84 and 4.04 µs in the controls and 2.23 and 1.79 µs in the candidates. Caller-thread allocation fell from about 4,230 to 132–145 bytes per checkpoint. Writes fell from 120,000 to 40,000 with identical final file digests. With actual file forces, rates varied in both directions, with identical force counts and final file digests. The exact Java 17 candidate storage JAR (`cde0d89ed7001adcb5430bb7eb30817294a07e781b864dc4e98bab5dd93298ac`) passed 241 focused tests, including NIO and AIO coverage for a torn inactive-bank write after an acknowledged append.
+
+A separate process test appended, reclaimed and wrapped the ring before the parent sent SIGKILL. For each of NIO and AIO the parent killed one process after the last acknowledged append and another after writing and flushing the first 32 bytes of the next inactive bank. The old and candidate JARs each reopened all four files and recovered offsets 10 through 18 with payload verification. The partial-write fixture also verified that offset 19 was absent from the recovered prefix.
+
+A holder-side pass over the previous JFR found 1,105 FileRead events and 4.58 s of cumulative file-read time in S3 worker stacks under `readLocalLocations` during Produce. The candidate pins all requested committed WAL blocks before releasing the engine's maintenance monitor. The upload reads and validates each pinned block outside the monitor. Pending reclaim waits for pins to drain, and close waits for the lease. A request of more than 64 batch locations and WAL backends without this lease use the original serialized path. Kafka offset selection, record validation and upload publication checks run through the existing paths.
+
+A local probe ran four concurrent upload readers with an independent WAL index selector. Each upload read twelve validated 48 KiB batches from a real file. With 400 µs of added delay per positional read, adjacent control/candidate read rates were 147/606 and 145/603 batches/s. Index selection p99 fell from 397/262 ms to 67/44 µs. With zero added delay, the rate was 3,801/7,244 and 3,754/7,361 batches/s, with p99 falling from 54/47 ms to 101/80 µs. This isolates in-process concurrency with no concurrent mutation and no file forces. The isolated Java 17 candidate (`d66a44943cdf851f4b7e7500bfd3cf322fa55d6cdc1e85411731afbd25f359a7`) passed 241 selected tests. The combined candidate passed all 245, including NIO/AIO tests covering reads concurrent with close, reclaim of multiple pinned blocks and lease release on I/O failure.
+
+#### k3s comparison
+
+Both comparisons reused the single-Broker RF1 fixture with an observed 2 CPU and 2 GiB limit for each Broker and for the separate client. The JVM, MinIO, object target, four S3 workers and producer configuration matched the preceding run. Early ACK admissions were zero in every Kafka process. The capacity and persistence settings were fixed. Each process median uses three runs of 500,000 records, with live delivery verification and replay. The old and new Kafka processes ran in alternating pair order, old, new, new and old. Each experiment included AutoMQ before and after these four runs. The comparisons ran sequentially on shared nodes.
+
+| Comparison | Write old or AutoMQ / candidate (records/s) | Change | Replay old or AutoMQ / candidate (records/s) | Change | ACK p99 | Live p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Checkpoint pair 1 | 43,262 / 41,111 | -4.97% | 40,685 / 40,862 | +0.43% | 3.26 / 3.60 s | 18.89 / 19.33 s |
+| Checkpoint pair 2 | 47,945 / 44,102 | -8.01% | 38,475 / 39,005 | +1.38% | 3.31 / 3.53 s | 18.51 / 18.51 s |
+| Checkpoint vs AutoMQ first | 62,985 / 41,111 | -34.73% | 46,231 / 40,862 | -11.61% | 2.29 / 3.60 s | 12.49 / 19.33 s |
+| Checkpoint vs AutoMQ last | 60,418 / 44,102 | -27.01% | 47,662 / 39,005 | -18.16% | 2.48 / 3.53 s | 11.48 / 18.51 s |
+| Pinned upload pair 1 | 49,419 / 40,598 | -17.85% | 40,504 / 39,134 | -3.38% | 2.92 / 3.52 s | 19.10 / 17.89 s |
+| Pinned upload pair 2 | 41,730 / 40,958 | -1.85% | 39,625 / 41,782 | +5.44% | 3.55 / 3.38 s | 18.36 / 18.89 s |
+| Pinned upload vs AutoMQ first | 62,648 / 40,598 | -35.20% | 50,760 / 39,134 | -22.90% | 2.39 / 3.52 s | 10.83 / 17.89 s |
+| Pinned upload vs AutoMQ last | 57,925 / 40,958 | -29.29% | 50,100 / 41,782 | -16.60% | 2.86 / 3.38 s | 10.39 / 18.89 s |
+| Existing candidate vs AutoMQ first | 62,648 / 49,419 | -21.12% | 50,760 / 40,504 | -20.21% | 2.39 / 2.92 s | 10.83 / 19.10 s |
+| Existing candidate vs AutoMQ last | 57,925 / 41,730 | -27.96% | 50,100 / 39,625 | -20.91% | 2.86 / 3.55 s | 10.39 / 18.36 s |
+
+Checkpoint broker throttled periods / total periods in run order were 197/1,513, 361/2,049, 372/2,055, 362/2,042, 335/2,033, 220/1,496.
+
+Pinned upload broker throttled periods / total periods in run order were 213/1,447, 375/2,057, 386/2,068, 410/2,057, 381/2,044, 238/1,441.
+
+Both production experiments were withdrawn from the working tree. The checkpoint change improved local write-path costs while both k3s write medians fell and ACK p99 rose. The pinned upload change improved isolated WAL read concurrency. Its k3s write medians both fell and its replay and live tail results moved in different directions. The existing candidate with sequential read-ahead and the bounded S3 range transformer remains the baseline. Its 239 focused storage tests passed again after withdrawal. There were 36 verified measurement rounds across the two k3s comparisons.
+
+The coordinator preserves the raw logs, artifact digests and reports in `rf1-banked-write-1130` and `rf1-pinned-upload-1130` under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9`. The `verification` directory of the first run also contains both isolated source patches, the byte and time probes, and the crash-recovery evidence. Both runners exited with status 0. A final cluster query found neither namespace and zero matching pods.
+
+### RF1 multi-batch remote Fetch buffers
+
+AutoMQ 1.3.4 packs returned batches into a pooled response buffer. The candidate keeps the existing immutable batch views and sends them in order using Kafka's gathering channel. Eligibility requires an all-remote multi-batch Fetch, an object store that supplies independently owned range buffers, and complete validated KSO2 blocks. A response retains at most 2 MiB of block backing memory and at most twice its payload bytes. The fast path applies to responses of at least 64 KiB and at most 64 batch views. Local, mixed, legacy direct-range and oversized responses use the existing contiguous path. Broker-internal `LOG_END` consumers still receive `MemoryRecords`. Object fences, logical range validation, block and batch CRCs, and Fetch visibility checks execute before the representation choice.
+
+Across two alternating pairs of JVMs, the caller allocated 1,034,532 bytes to assemble a 1,033,344-byte response on the control and 2,252–2,253 bytes on the candidate. The complete returned contents matched in CRC32C. The test isolates assembly. A separate TLS socket test sent and verified the same-sized Kafka frame through the real network channel. Targeted tests also exercised short writes, pending TLS output and backing buffers retained by the same block.
+
+The local KRaft Broker and Java Consumer fixture replayed 90,720 records over three partitions. In each fresh process, a preliminary read verified the consumer representation and `LOG_END` compatibility, then one warmup and three measured rounds checked offsets and payload contents. Each measured round issued 144 data GETs and transferred 93,844,224 data bytes. Local transport used either immediate responses or an 8 ms fixed delay plus 100 MiB/s shared bandwidth. Each row compares the middle round rate from one control process and one candidate process. JVM order within each transport setting was old, new, new and old.
+
+| Range transport | Pair | Replay old / new (records/s) | Change |
+| --- | ---: | ---: | ---: |
+| Immediate | 1 | 17,064 / 22,529 | +32.03% |
+| Immediate | 2 | 17,173 / 22,490 | +30.96% |
+| 8 ms plus bandwidth limit | 1 | 15,035 / 19,231 | +27.91% |
+| 8 ms plus bandwidth limit | 2 | 15,018 / 19,118 | +27.30% |
+
+The Java 17 artifact hashes were `407ceb54db6d85548a94014232e7ce32f3358769ffe4a808347c2b41c568264a` for storage and `9125d3d9ab3efc66257b35ddcccac89947a31c2dc2e4491f194c8c69ab2869cd` for the S3 plugin.
+
+#### k3s replay and Produce
+
+The fixture reused the single-Broker RF1 policy with the experimental early ACK disabled, three partitions, the 4 MiB upload target, the same 2 CPU / 2 GiB limits and Java 17. The broker and client ran on separate shared nodes. The producer used `acks=1` and the same batching settings as the previous comparison. The run order was AutoMQ, old, new, new, old, AutoMQ. Each rate is the median of three 500,000-record rounds. Every round validated live and replayed records. The runner checked the expected storage and S3 plugin JAR hashes on both broker classpaths.
+
+| Comparison | Write reference / candidate (records/s) | Change | Replay reference / candidate (records/s) | Change | ACK p99 | Live p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| New vs old / 1 | 42,939 / 47,164 | +9.84% | 40,137 / 42,480 | +5.84% | 3.46 / 2.94 s | 18.32 / 19.82 s |
+| New vs old / 2 | 43,134 / 45,654 | +5.84% | 40,739 / 43,744 | +7.38% | 3.19 / 3.36 s | 18.29 / 19.49 s |
+| New vs AutoMQ / 1 | 62,060 / 47,164 | -24.00% | 53,098 / 42,480 | -20.00% | 2.37 / 2.94 s | 10.71 / 19.82 s |
+| New vs AutoMQ / 2 | 61,933 / 45,654 | -26.29% | 51,551 / 43,744 | -15.14% | 2.46 / 3.36 s | 12.20 / 19.49 s |
+| Old vs AutoMQ / 1 | 62,060 / 42,939 | -30.81% | 53,098 / 40,137 | -24.41% | 2.37 / 3.46 s | 10.71 / 18.32 s |
+| Old vs AutoMQ / 2 | 61,933 / 43,134 | -30.35% | 51,551 / 40,739 | -20.97% | 2.46 / 3.19 s | 12.20 / 18.29 s |
+
+Broker throttled periods / total periods in run order were 203/1,438, 385/2,048, 389/2,039, 383/2,038, 392/2,056, 233/1,494.
+
+Sampled broker working-set peaks in run order were 1311, 1566, 1593, 1576, 1572, 1322 MiB.
+
+The candidate remains in the local working tree. Both paired replay medians rose while both live delivery p99s increased by 6.6–8.2%. The live and Produce workloads share broker resources, and this fixture lets the producer send as fast as it can. A fixed-rate comparison would be needed to isolate the live latency effect. The observed paired write changes include shared-node variation, and this candidate changes only Fetch response assembly. All 261 focused storage tests passed against the exact Java 17 artifact and in the Gradle build. The six S3 suites passed 27 tests and skipped three integration cases that require a configured local endpoint.
+
+The runner exited with status 0 and all 18 measured rounds passed data verification. A final cluster query confirmed that the namespace and its pods were gone. The raw runs, local tests, isolated source patch, and hashes are under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-fetch-buffers-1130`.
+
+#### k3s live Fetch at 30,000 records/s
+
+The follow-up kept the same Broker and S3 artifacts, RF1 placement and resource limits. The four producer threads paced only the 500,000 measured live-write submissions using a shared monotonic schedule. Serial warmup and the additional 5,000 submissions during replay kept their previous behavior. The client recorded both actual submissions and ACK completion. Across all 18 verified rounds the actual average offered load was 29,971–30,000 records/s. One-second counts ranged from 29,269 to 30,729 and the highest per-round p99 submission lateness was 17.9 ms. Producer batching remained at `linger.ms=5` and `acks=1`.
+
+| Comparison | Replay reference / candidate (records/s) | Change | ACK p99 reference / candidate (ms) | Live p99 reference / candidate (s) |
+| --- | ---: | ---: | ---: | ---: |
+| New vs old / 1 | 41,715 / 41,423 | -0.70% | 207 / 211 | 10.82 / 9.85 |
+| New vs old / 2 | 40,701 / 40,628 | -0.18% | 261 / 243 | 11.07 / 10.44 |
+| New vs AutoMQ / 1 | 50,025 / 41,423 | -17.19% | 33 / 211 | 0.47 / 9.85 |
+| New vs AutoMQ / 2 | 47,802 / 40,628 | -15.01% | 39 / 243 | 0.48 / 10.44 |
+
+Each cell is a process median of three rounds. Both paired live p99s improved by 5.7–9.0% at the fixed offered load. The replay medians differed by less than 1% between the two Kafka variants in this run. Live p99 in the first round of every fresh process was higher than the process median. Those first-round values were 9.95 and 9.33 s on AutoMQ and 15.64–16.67 s on Kafka. Broker throttled periods / total periods in run order were 230/1,497, 478/2,075, 498/2,036, 494/2,061, 482/2,073 and 297/1,520. Sampled Broker working-set peaks were 1317, 1443, 1485, 1456, 1458 and 1315 MiB. The fixed write rate establishes a latency comparison at that load. The saturating run above measures the write throughput gap.
+
+The runner exited 0 with all 18 data checks and nonempty object uploads verified. The namespace and Pods were removed and independently checked. The coordinator holds the artifacts and full rounds in `rf1-fixed-live-1130`.
+
+### Partition concurrency on the consumer Fetch path
+
+The current `ReplicaManager.readFromLog` reads partitions serially and charges each actual result against the remaining response budget. The shared-storage read can wait for a committed range GET inside that loop. AutoMQ 1.3.4 has a fast read pass for data it can serve immediately and a pool for slower reads. Its slow path assigns byte budgets to multiple partitions before awaiting their futures. This allows I/O for a second partition to progress while the first waits. [AutoMQ Fetch implementation](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/core/src/main/scala/kafka/server/streamaspect/ElasticReplicaManager.scala#L395-L452) [Parallel partition reads](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/core/src/main/scala/kafka/server/streamaspect/ElasticReplicaManager.scala#L797-L857)
+
+The local KRaft replay fixture compared one consumer assigned all three partitions with three consumers assigned one partition each. Every measured scan validated 90,720 records, issued 144 data GETs, and transferred 93,844,224 data bytes. The per-partition Fetch limit and data were identical. Each process median represents three measured scans after a warmup. The JVM had two active processors configured and the processes ran on macOS without a cgroup. The split also changes socket concurrency and parallel client processing.
+
+| Transport | Single / split, first pair (records/s) | Single / split, second pair (records/s) |
+| --- | ---: | ---: |
+| 8 ms fixed latency and a shared 100 MiB/s link | 17,157 / 47,240 | 17,160 / 48,074 |
+| Immediate in-memory responses | 20,007 / 53,143 | 20,053 / 52,509 |
+
+Two isolated Broker prototypes kept one KafkaConsumer and the 8 ms transport. Both used a bounded executor, preserved request order and response byte accounting, and left followers on the existing path. The first scheduled waves only after the first nonempty partition had completed and improved the adjacent replay medians by 4.5% and 6.0%. The second also scheduled an initial wave and rechecked any result requiring Kafka's first oversized batch exception. Its paired gains were 2.0% and 4.7%. A diagnostic run confirmed that all 93 initial Fetch calls included three partitions and that the second prototype completed 186 worker tasks. A local Broker check verified result order, the total byte limit, the oversized-first-batch exception and topic-ID fencing. Both prototypes stayed outside the working sources. The much larger gains from independent connections persisted with immediate responses. The results leave time between consecutive Fetches on one connection as a separate cost to measure.
+
+### Reusing the WAL block write buffer
+
+AutoMQ builds a block from existing record bodies and recycled headers. The isolated write candidate reuses a 1 MiB direct encoding buffer per ring writer, with at most four buffers in the Broker. The existing heap path handles larger blocks. Positional writes consume the buffer before the same worker can reuse it. Padding is cleared before the existing CRC is computed, and the data force and tail checkpoint force preserve their order. [AutoMQ block buffer ownership](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/wal/impl/block/BlockImpl.java#L89-L156)
+
+In two alternating Java 17 process pairs writing variable blocks to a real local file, warmed encoding and positional write time changed from 46.7 to 40.6 µs and from 47.7 to 40.8 µs per block. The probe excluded force calls from timing. Caller heap allocation went from 183,516 to about 1,260 bytes per block. A poisoned reusable buffer produced identical block bytes and WAL locations, including when the next block was shorter and when it exceeded the reusable capacity.
+
+All 261 targeted storage tests passed against the exact candidate JAR `9ce1976025336933e6f9a333445135e1ddec04672b39314bf63a3545776e0156`. Separate process probes using both NIO and AIO killed the writer after acknowledged writes had wrapped the ring, after a partial write of the next data block, and after a partial write of the next inactive checkpoint slot. Both the control and candidate reopened all six files and verified the payloads at acknowledged offsets 10 through 18. These are process-crash and deliberately torn-write checks. The storage device remained powered.
+
+A separate pass over the previous default-ACK Linux JFR counted 5,164 data-force and 4,977 tail-force calls during Produce. Of those tail calls, 1,133 overlapped some data-force call. Pairing starts within 250 µs without reusing an event matched 781 pairs. The counts describe the original timing. A shared barrier would need to prove that every covered data or checkpoint write completed before that barrier began, and preserve a completed data barrier before serializing a checkpoint for that data.
+
+#### Saturating RF1 k3s comparison
+
+The current Fetch candidate served as the control for the WAL buffer experiment. Both Kafka arms used the same S3 plugin, default durability policy, 4 MiB upload target and JVM settings. The separate client and single Broker each had a 2 CPU / 2 GiB limit. The fixture ran AutoMQ, control, WAL buffer candidate, candidate, control and AutoMQ. Each row uses process medians from three verified 500,000-record rounds with unpaced writes, live delivery and replay. The runtime storage and S3 JAR hashes were checked on both broker classpaths. The experimental early-ACK counter was zero for every Kafka run.
+
+| Comparison | Write reference / candidate (records/s) | Change | Replay reference / candidate (records/s) | Change | ACK p99 | Live p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| WAL buffer vs control / 1 | 47,748 / 45,610 | -4.48% | 41,117 / 42,719 | +3.90% | 2.93 / 3.14 s | 18.66 / 18.91 s |
+| WAL buffer vs control / 2 | 46,001 / 47,016 | +2.21% | 43,149 / 42,026 | -2.60% | 3.29 / 3.00 s | 18.40 / 19.07 s |
+| Current Fetch candidate vs AutoMQ / 1 | 62,767 / 47,748 | -23.93% | 46,862 / 41,117 | -12.26% | 2.39 / 2.93 s | 10.81 / 18.66 s |
+| Current Fetch candidate vs AutoMQ / 2 | 60,288 / 46,001 | -23.70% | 50,784 / 43,149 | -15.03% | 2.56 / 3.29 s | 12.23 / 18.40 s |
+
+The smaller encoding allocation did not yield consistent Broker throughput gains. Live p99 was higher in both WAL buffer arms. The Fetch optimization remains in the working tree based on its saturating replay and fixed-rate live results. The WAL buffer patch is recorded as an isolated experiment. Broker throttled periods / total periods in run order were 242/1,486, 348/2,044, 371/2,026, 392/2,044, 402/2,024 and 258/1,496. Working-set peaks were 1314, 1476, 1478, 1432, 1463 and 1315 MiB. Kafka checkpoints covered 1.01–1.02 physical blocks per durability cohort across all four runs.
+
+The client also recorded one-second counts of submissions, ACKs and deliveries after each completed round. All six processes confirmed and delivered each measured record. In the comparison between the two AutoMQ processes and the two retained Kafka controls, the median time to the first delivery was 29.6–91.6 ms and the median peak ACK-minus-delivery backlog was 421,000–438,000 records. From the last second containing an ACK to the last second containing a delivery, the process medians were 9 and 10 seconds for AutoMQ and 16 seconds for both Kafka controls. The one-second bins approximate the drain interval. This identifies slower draining after ACKs under the offered burst, while the earlier fixed-rate comparison quantifies the separate latency gap at steady load.
+
+The runner exited 0 and the namespace and Pods were independently confirmed gone. The coordinator preserves the 18 rounds, hashes, cost checks and timeline in `rf1-wal-buffer-1130`. The sibling `rf1-fixed-live-1130/verification` holds the isolated source, local probes, and force and recovery evidence.
+
+## Demand DataBlock planning for a complete Fetch
+
+AutoMQ's StreamReader selects a set of blocks against the stream read window and starts the corresponding reads before assembling records. The comparison candidate builds an ordered plan from Kafka's already selected batch ranges. It resolves object indexes together, issues a single demand read per distinct validated block through the shared cache, and reassembles batches in Kafka order. The plan checks the exact logical offsets, epoch and payload length and holds one logical read lease per object through completion, including after caller cancellation. It uses the existing eight admitted Fetch slots and accepts at most four objects, four blocks and 2 MiB of encoded blocks per plan. Legacy objects, exhausted slots and unusable plans retry through the existing reader, which validates equivalent committed physical copies independently. [AutoMQ StreamReader block planning](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/cache/blockcache/StreamReader.java#L300-L371)
+
+Two Java 25 local KRaft process pairs kept one consumer on one connection and three partitions. Each measured round checked 90,720 records and transferred the same 93,844,224 data bytes in 144 GETs. The transport serialized bytes on one simulated 100 MiB/s link while permitting independent requests to overlap. The first setting charged 8 ms to each data request. The second charged 25 ms to metadata and data requests. These are transport models with preloaded committed metadata, so they measure exposure to object-store latency independently of uploading and WAL force calls.
+
+| Simulated transport | Control / candidate, pair 1 (records/s) | Control / candidate, pair 2 (records/s) |
+| --- | ---: | ---: |
+| 8 ms data requests | 17,065 / 17,532 | 16,895 / 18,665 |
+| 25 ms data and metadata requests | 10,517 / 16,734 | 10,328 / 16,563 |
+
+The exact Java 17 k3s candidate `6b77fc68c3e346e1b41f5f154d8ef42ce405b1e2a52725f44120baab68d5fdd4` passed 263 targeted storage tests, including two delayed blocks completing out of order and cancellation during concurrent I/O. A subsequent working-source check also covered fallback from a corrupted primary block to an independently committed copy through the normal Fetch entry point.
+
+### k3s result
+
+The same split client/Broker fixture ran AutoMQ, control, plan, plan, control and AutoMQ with three saturating `acks=1` rounds each. The exact control was `407ceb54db6d85548a94014232e7ce32f3358769ffe4a808347c2b41c568264a`. Experimental early ACK admissions were zero. All records and object uploads were validated. Each row uses a process median.
+
+| Plan vs control | Write control / plan (records/s) | Change | Replay control / plan (records/s) | Change | Live p99 control / plan |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pair 1 | 45,513 / 44,641 | -1.92% | 44,177 / 41,638 | -5.75% | 19.21 / 18.07 s |
+| Pair 2 | 43,339 / 43,640 | +0.70% | 43,259 / 43,345 | +0.20% | 19.53 / 19.77 s |
+
+The larger gain in the 25 ms transport model did not carry to the real shared-node k3s workload. Both replay and live p99 changed direction between pairs. The demand plan stayed an experiment and the working tree returned to the previous Fetch implementation. The raw rounds, cost checks, and source patches are in `rf1-block-plan-1130` on the coordinator. The runner exited 0 and an independent query confirmed the test namespace and Pods were gone.
+
+## Banked WAL data and tail checkpoint pipeline
+
+AutoMQ separates completion of a written block from the position of its contiguous window. Our banked layout requires a durably forced data prefix before serializing a checkpoint that includes it. The pipeline keeps that ordering and lets the checkpoint executor own the barrier on the same file handle. After forcing block A, the executor serializes A's tail checkpoint, then snapshots the queue of completed positional writes. Its next `force` can cover both the checkpoint bytes for A and completed data writes for B. A is eligible for durability publication after that force, and B still requires a subsequent forced tail checkpoint. Ready head checkpoints take priority over continuing the data loop. Sparse traffic can still use two barriers for one append. The file format and normal failure fencing are preserved. [AutoMQ write and window completion](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/wal/impl/block/SlidingWindowService.java#L531-L551)
+
+Controlled runs wrote 4,200 groups of 48 KiB into banked files with a maximum 128 KiB block, a 1 ms seal interval and a serialized 500 µs simulated barrier. They verified every record on replay. With 12 outstanding groups, the paired rates changed from 3,163 to 4,982 and from 3,089 to 4,970 groups/s. Total forces changed from 2,059 to 1,264 and from 2,090 to 1,264. With 48 outstanding the rates changed from 11,891 to 21,329 and from 12,007 to 21,387 groups/s, with 539 to 281 and 529 to 280 forces. Actual macOS forces were more variable, including a large tail stall in one candidate process. Those probes isolate the barriers from Kafka, object storage and broker resource contention.
+
+An early pipeline candidate that yielded to reclamation only after a fixed number of barriers reached capacity in a 4 MiB ring stress test. The revised executor yields as soon as the head checkpoint is ready. Three repeated NIO and AIO runs each reclaimed over 24 MB from the 4 MiB ring, completed outstanding appends on close and verified every retained acknowledged tail record after reopening. A deterministic gated test demonstrated three barriers for two deliberately staggered appends and injected an error in the shared barrier. NIO and AIO each preserved the prior acknowledgement and failed both affected appends. Six process termination checks verified recovery before the shared barrier, after A's acknowledgement and after B's acknowledgement. Both the control and the candidate reopened the same files. The checks exercised process termination on a powered device.
+
+### RF1 k3s result
+
+The Java 17 pipeline JAR `c2b7b122f209f9d355f2ee938ef9fb14f9181b1f4a7add86a0e67dbcf67b472e` passed 263 targeted storage tests and the gated barrier, process termination and wrap probes. The retained working sources also passed the focused Gradle storage suites and main and test Checkstyle.
+
+The fixture ran AutoMQ, control, pipeline, pipeline, control and AutoMQ. Each process completed three 500,000-record rounds with `acks=1`, RF1, shared nodes, 2 CPU / 2 GiB limits for the Broker and the separate client, a 4 MiB Kafka upload target, and `linger.ms=5`. The default ACK policy was used and the early-ACK counters were zero. Runtime JAR hashes, entire record streams and nonempty uploads were verified. These are separate from the Fetch-plan runs.
+
+| Pipeline vs reference | Write reference / pipeline (records/s) | Change | Replay reference / pipeline (records/s) | Change | ACK p99 | Live p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control / 1 | 42,047 / 45,713 | +8.72% | 41,563 / 40,799 | -1.84% | 3.28 / 3.19 s | 18.27 / 17.95 s |
+| Control / 2 | 43,944 / 44,748 | +1.83% | 42,399 / 43,284 | +2.09% | 3.10 / 3.10 s | 19.24 / 18.61 s |
+| AutoMQ / 1 | 58,643 / 45,713 | -22.05% | 51,582 / 40,799 | -20.91% | 2.56 / 3.19 s | 11.69 / 17.95 s |
+| AutoMQ / 2 | 58,884 / 44,748 | -24.01% | 51,471 / 43,284 | -15.91% | 3.07 / 3.10 s | 11.76 / 18.61 s |
+
+Both write and live-tail pairs favored the pipeline, while the replay changes crossed zero. The pipeline is retained in the local candidate. The samples support a write-path gain under this workload with substantial variance between pairs. AutoMQ still clears live backlog faster. The median interval from the last ACK bucket to the final delivery bucket was 15 and 16 seconds for the pipeline and 9 seconds in both AutoMQ processes. Sampled Broker working-set peaks in run order were 1310, 1474, 1412, 1468, 1418 and 1316 MiB. Broker throttled periods / total periods were 238/1,472, 389/2,046, 384/2,035, 378/2,029, 393/2,057 and 208/1,453.
+
+The coordinator contains the 18 measured rounds, source patches, replay and crash checks, exact artifact hashes and resource evidence in `rf1-barrier-pipeline-1130`. Both this run and `rf1-block-plan-1130` exited 0, and the final cluster query found neither namespace and no associated Pods.
+
+## Confirmed WAL batches for streaming uploads
+
+AutoMQ transfers Stream-confirmed records into Delta WAL Cache and starts uploads from the cache block's ordered records. The new experiment applies that ownership path to the parallel ring while keeping Kafka's existing WAL and high-watermark boundaries. After append durability and successful WAL-index publication, an exact-sized immutable batch can transfer into a 64 MiB confirmed buffer without copying the payload. Fetch can use the same body. Streaming upload resolves each planned DataBlock from the confirmed buffer first and batch-reads the missing addresses from WAL. An upload miss stays outside the buffer. Both hit and mixed reads verify the current locations and the WAL backend's health, and the packer still validates record identity before serialization. [AutoMQ confirmed cache publication](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/S3Storage.java#L685-L705) [AutoMQ upload from cached records](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/S3Storage.java#L781-L802)
+
+Logical WAL addresses order the confirmed buffer for eviction and release. The persisted reclaim head removes only the covered address prefix and rejects insertions behind it. A generation prevents old completions from filling a cleared buffer on close or on a fallback index rebuild. The accounting budget covers 64 MiB for newly confirmed bodies and 16 MiB for the previous local read-cache path. Recovered appends start cold. Truncation, upload authorization, Kafka visibility, checksum validation and WAL recovery use existing authoritative state.
+
+Two Java 17 process pairs serialized the same 128 batches from a real banked WAL into a 4,198,040-byte object. Each process ran one warmup and three measured rounds of 50 pack operations. The source data, offsets, output SHA-256 and part sizes matched. The probe measures packing and caller-thread heap allocation, with no concurrent producer or S3 transport. A separate control reopened the WAL before measuring to exercise cold upload fallback. After reopening the candidate served all 25,728 batches from WAL. On the resident workload it served all 25,728 from confirmed memory.
+
+| Source | Control / candidate, first pair (MiB/s) | Control / candidate, second pair (MiB/s) | Heap allocation per object |
+| --- | ---: | ---: | ---: |
+| Recently confirmed | 1,161 / 2,065 | 1,131 / 2,080 | 18.64 MB / 8.98 MB |
+| Reopened WAL | 1,118 / 1,128 | 1,067 / 1,098 | 18.62–18.64 MB / 18.66 MB |
+
+The exact Java 17 storage JAR `9c53d7f695d6bfb0e7aafbede5ae2645e5a8d6af139c94772f06e9f96d785269` passed 283 focused tests, including 18 additional streaming upload, uploader role and metrics tests. The main storage suites passed with main and test Checkstyle and SpotBugs in the working source build. New tests verify gating on confirmation, byte-for-byte consistency with cold fallback, exact ordered batches after eviction, the failure fence, rejection of a truncated candidate, and prefix-only cache release following a forced ring head.
+
+### Paired RF1 k3s results for confirmed uploads
+
+The November 30 fixture ran AutoMQ, barrier-pipeline control, confirmed buffer, confirmed buffer, control and AutoMQ. Each process measured three rounds of 500,000 records with three partitions, four producers, `acks=1` and `linger.ms=5`. The single Broker and separate client each had 2 CPU / 2 GiB limits on shared nodes. The Kafka upload target was 4 MiB. Every round checked complete live and replay contents. Runtime classpath hashes matched and all four Kafka processes recorded zero early-ACK admissions.
+
+| Comparison / pair | Write reference / measured (records/s) | Write change | Replay reference / measured (records/s) | Replay change | ACK p99 reference / measured | Live p99 reference / measured |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Buffer vs control / 1 | 45,511 / 42,967 | -5.59% | 40,430 / 41,450 | +2.52% | 3.09 / 3.32 s | 20.06 / 16.52 s |
+| Buffer vs control / 2 | 43,045 / 46,678 | +8.44% | 41,040 / 40,256 | -1.91% | 3.28 / 2.98 s | 20.48 / 18.05 s |
+| Buffer vs AutoMQ / 1 | 57,620 / 42,967 | -25.43% | 48,563 / 41,450 | -14.65% | 2.67 / 3.32 s | 11.66 / 16.52 s |
+| Buffer vs AutoMQ / 2 | 60,482 / 46,678 | -22.82% | 47,905 / 40,256 | -15.97% | 2.52 / 2.98 s | 12.21 / 18.05 s |
+| Control vs AutoMQ / 1 | 57,620 / 45,511 | -21.02% | 48,563 / 40,430 | -16.75% | 2.67 / 3.09 s | 11.66 / 20.06 s |
+| Control vs AutoMQ / 2 | 60,482 / 43,045 | -28.83% | 47,905 / 41,040 | -14.33% | 2.52 / 3.28 s | 12.21 / 20.48 s |
+
+Each buffer process served 33,075 upload batches from confirmed memory and zero from WAL, including warm-up. Processing a scan after reopening the WAL still exercised the cold read path in the local probe. The buffer reduced live-read p99 by 17.67% and 11.83%, and the write and replay changes reversed direction between pairs. The confirmed-buffer change is retained locally for the live-read improvement. The short shared-node comparison leaves write and replay throughput effects uncertain. AutoMQ still completed live delivery sooner.
+
+From the last ACK bucket to the final delivery bucket, the process medians were 17 s for both controls, 13 s and 15 s for the buffer, and 9 s and 10 s for AutoMQ. Sampled Broker working-set peaks in run order were 1,318, 1,379, 1,346, 1,347, 1,326 and 1,317 MiB. Whole-run Broker throttled periods / total periods were 207/1,540, 289/2,126, 319/2,061, 331/2,044, 374/2,060 and 203/1,548.
+
+At similar uploaded bytes, the two buffer processes listed 460 and 454 nonempty objects with a median of 4,171,280 B. The AutoMQ processes listed 107 and 104 with a median of about 19.8 MB. The earlier 20 MiB configuration experiment raised the working set and reduced write medians against its paired AutoMQ runs. This design needs to account for allocation and outstanding uploads as it reduces object count. The current packer writes into a serialized DataBlock and copies that block into an upload part. Both S3 put paths then call `RequestBody.fromByteBuffer`, which copies the payload in the resolved AWS SDK. AutoMQ composes encoded blocks into its upload parts. Immutable payload ownership would allow a streaming request to consume block components with a byte budget and reopen them on retry. The measured object counts establish a difference in layout. Attributing time to those copies, range requests and the remaining data/checkpoint force cycle calls for phase-level measurements of the exact candidate. [AutoMQ object writer](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/ObjectWriter.java)
+
+The runner exited 0. The test namespace was deleted, and an independent cluster query found no remaining Pod from it. Exact runtime hashes, manifests, 18 measured rounds, object listings, resource samples, probe evidence and final verified summaries are under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-confirmed-upload-1130/` on the coordinator.
+
+## Stream encoded blocks directly to S3
+
+AutoMQ groups encoded blocks into a composite buffer before submitting an upload part. The KSO2 candidate exposes ordered read-only slices of its encoded blocks, index and footer through the existing pull-based source. The known-size S3 path requests one part at a time and makes a fresh stream over independent positions for each SDK read. This removes the contiguous part assembly and the copy made by `RequestBody.fromByteBuffer` on that path. Exact part lengths, S3 multipart rules, the contiguous adapter for other stores, KSO2 checksums, and PREPARE and COMMIT ordering remain in place. [AutoMQ block composition](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/ObjectWriter.java#L163-L189)
+
+Two Java 17 process pairs packed 128 confirmed 32 KiB batches from a banked WAL and streamed each 4,198,040-byte object through the production S3 request-body construction to an in-process hashing sink. Each process measured three rounds of 50 uploads after one warm round. All object SHA-256 hashes and metadata matched. Worker-thread allocation per object fell from 13.17 MB to 4.78 MB. The paired medians were 283.27 / 295.91 MiB/s and 292.17 / 299.61 MiB/s. The sink measures serialization and request-body consumption without network or SDK HTTP overhead.
+
+An independent loopback HTTP check ran the real AWS SDK client and returned HTTP 500 after reading the first request body. The SDK retried and the server verified both decoded bodies were byte-identical to the same 4,198,040-byte source. The Java 17 storage and S3 artifacts passed 216 focused tests. One test requiring a configured S3 integration endpoint was skipped by assumption. The focused tests also verified KSO2 golden bytes across part boundaries and read-only heap and direct buffers on single and multipart calls.
+
+### WAL barrier profile
+
+A separate instrumented run used the preceding confirmed-buffer JAR, which has the same WAL bytecode as the component-stream candidate. It ran the matched three-round k3s workload with a zero-threshold JFR `FileForce` event. Classification used the shared-ring file path and the caller frames above the I/O layer.
+
+| WAL force caller | Calls | Mean | P95 | Sum of call durations |
+| --- | ---: | ---: | ---: | ---: |
+| Data-only barrier | 13,428 | 0.769 ms | 1.605 ms | 10.323 s |
+| Tail checkpoint barrier, eligible to share with completed data writes | 14,209 | 0.468 ms | 1.007 ms | 6.655 s |
+| Other ring checkpoint | 286 | 0.685 ms | 1.763 ms | 0.196 s |
+
+The counts cover warm-up, Produce, live delivery and replay in the diagnostic. There were 1.95 main-path forces per recorded tail barrier. JMX reported 14,565 data blocks, 14,209 durable cohorts and 1.025 blocks per cohort. The tail path can cover later data writes in the same force. A tail-path stack alone does not say whether any later block joined that barrier. These are call durations, and concurrent I/O and publication can overlap them. The actual data-only forces were more expensive in this run. The profile also captured 83 tail-slot write calls over the 1 ms `FileWrite` threshold. Their p95 was 5.902 ms within that captured subset.
+
+The same diagnostic estimated 1,288 MiB attributable to packer part assembly, 1,102 MiB to SDK request-body creation and 1,513 MiB to DataBlock serialization from weighted allocation samples. The last category still allocates in the component-stream candidate. JMX counted 31,597 upload buffer hits and 1,478 WAL batch reads in the instrumented run. Above the 1 ms JFR threshold, `readUploadBlock` recorded 157 monitor waits totaling 3.525 s, and `selectStoredBatches` recorded 35 totaling 2.671 s. The totals span worker threads. The trace identifies waiter sites, with no attribution to the path held by the previous owner. The diagnostic namespace exited and a separate cluster query found zero associated Pods.
+
+### Paired RF1 results for component uploads
+
+The main comparison held Kafka's object target at 4 MiB. The run order was AutoMQ, confirmed-buffer control, component upload, component upload, control and AutoMQ. Each process measured three 500,000-record rounds at RF1 and `acks=1` with the existing three partitions, four producers and `linger.ms=5`. The single Broker and separate client each had 2 CPU / 2 GiB limits on shared nodes. The control storage and S3 JAR hashes were `9c53d7f695d6bfb0e7aafbede5ae2645e5a8d6af139c94772f06e9f96d785269` and `9125d3d9ab3efc66257b35ddcccac89947a31c2dc2e4491f194c8c69ab2869cd`. The component JAR hashes were `16b58b81646568b47bd245e67b0ffe63322da5345743f1a59d5b5094c38a9c40` and `6ce4eef6d75b26652ede3178be4c280c375e3f1fea28803ef72f348c9b2938dd`. Both runtime classpaths were checked. All live and replay records passed validation, and Kafka's early-ACK counts were zero.
+
+| Comparison / pair | Write reference / measured (records/s) | Write change | Replay reference / measured (records/s) | Replay change | ACK p99 reference / measured | Live p99 reference / measured |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Component vs control / 1 | 46,569 / 50,004 | +7.37% | 37,635 / 40,583 | +7.83% | 3.40 / 2.85 s | 17.44 / 17.67 s |
+| Component vs control / 2 | 44,389 / 45,825 | +3.23% | 42,591 / 39,102 | -8.19% | 3.35 / 3.06 s | 17.36 / 19.18 s |
+| Component vs AutoMQ / 1 | 61,987 / 50,004 | -19.33% | 50,327 / 40,583 | -19.36% | 2.43 / 2.85 s | 10.29 / 17.67 s |
+| Component vs AutoMQ / 2 | 62,973 / 45,825 | -27.23% | 46,948 / 39,102 | -16.71% | 2.36 / 3.06 s | 11.87 / 19.18 s |
+| Control vs AutoMQ / 1 | 61,987 / 46,569 | -24.87% | 50,327 / 37,635 | -25.22% | 2.43 / 3.40 s | 10.29 / 17.44 s |
+| Control vs AutoMQ / 2 | 62,973 / 44,389 | -29.51% | 46,948 / 42,591 | -9.28% | 2.36 / 3.35 s | 11.87 / 17.36 s |
+
+Both component runs improved Produce and ACK latency against their controls. Replay crossed zero and live p99 increased by 1.36% and 10.47%. From the last ACK bucket to final delivery, medians were 15 / 15 s and 15 / 16 s. Candidate upload coverage was 100% and 92.96% confirmed buffer hits, compared with 99.78% and 100% in the adjacent controls. Sampled Broker working-set peaks in run order were 1,319, 1,374, 1,345, 1,470, 1,340 and 1,314 MiB. The samples include warm-up, live delivery and replay on shared nodes.
+
+### Exploratory 20 MiB multipart runs
+
+After the primary comparison, two processes ran the same component-upload JARs with a 20 MiB target and the same resource and workload limits. Both sets of three rounds passed live and replay validation. Each run produced 72 objects above the 16 MiB upload part size, exercising real multipart uploads to MinIO. Kafka's early-ACK counts were zero in both runs.
+
+| Run | Write (records/s) | Replay (records/s) | ACK p99 | Live p99 | Nonempty objects | Sampled Broker peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 MiB / 1 | 47,912 | 45,791 | 2.89 s | 12.72 s | 148 | 1,366 MiB |
+| 20 MiB / 2 | 47,591 | 38,463 | 3.07 s | 13.34 s | 149 | 1,613 MiB |
+
+The 4 MiB component runs produced 456 / 461 objects with roughly the same total bytes. Both 20 MiB processes delivered live records sooner, with last-ACK-to-delivery buckets of 9 / 10 s versus 15 / 16 s in the 4 MiB component runs and 8 / 10 s in AutoMQ. Produce medians fell inside the 4 MiB component range and replay still varied. The later runs establish the behavior of the larger layout on the same candidate. A matched 20 MiB control and a balanced order would be needed to attribute the larger-layout result to component streaming. The component code is retained locally for the reduced allocation, the repeatable 4 MiB Produce improvement, and verified multipart behavior. The 20 MiB target was a benchmark configuration.
+
+Both runners exited 0. Cluster queries confirmed both dedicated namespaces and their Pods were gone. The coordinator directories `rf1-component-upload-1130` and `rf1-component-force-1130` under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/` preserve the runtime hashes, manifests, 18 matched rounds, six exploratory rounds, three diagnostic rounds, object listings, JFR, probes, scripts and cleanup checks.
+
+## Dispatch banked WAL blocks when the pipeline is idle
+
+AutoMQ polls the oldest ready block, then can seal the active block and dispatch it as soon as its write-rate budget permits. Its writer persists a scan window separately from each block completion. Kafka's banked ring still requires an independently forced data prefix before writing its durable tail. The existing scan-window inspector has no RF1 evidence to distinguish a never-confirmed hole from damage to a previously confirmed block. The latter recovery problem needs to be resolved before using the window as an ACK boundary. [AutoMQ block polling and dispatch](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/wal/impl/block/BlockWALService.java)
+
+A file-image probe checked the consequence of writing the banked tail before the same force as its data. It constructed two histories from a real banked WAL, one with a newly persisted tail and a missing unconfirmed block, and one with the same block acknowledged and later damaged. The final file images were byte-identical. The older valid bank could recover only the first acknowledgement. Current recovery rejected both ambiguous images upon validating the newest bank's contents. Safely dropping the data-before-checkpoint dependency requires new evidence beyond those banked bytes.
+
+A bounded handoff experiment let a banked tail force wait for a following block that had already been dispatched. An NIO/AIO I/O gate showed three barriers for two deliberately staggered appends, with only the first eligible for publication after the shared barrier. Injecting a failure at the shared barrier failed both append futures and preserved the preceding ACK on reopen. With the usual 1 ms seal interval and 700 µs simulated forces, a single outstanding group still used 2,402 force calls for 1,200 groups, including startup. At four and twelve outstanding groups, paired throughput direction varied and the measured main-path force-to-checkpoint ratio was close to two. Most of those cohorts had no overlapping data to hand off in this probe. The handoff patch was withdrawn.
+
+A separate Linux/XFS probe on the Broker node compared page-cache and JDK `DIRECT` handles with the same explicit durability forces. At one outstanding group, rates were 426 / 377 and 431 / 379 groups/s. At four they were 1,163 / 1,090 and 1,207 / 1,210, and at twelve 2,164 / 2,152 and 2,222 / 2,370. Each run replayed all 1,200 groups. These short device-only results use a two-processor JVM setting on a shared host. They gave no repeatable reason to introduce a direct backend into the Broker.
+
+The next candidate keeps the existing active-block size, admission and capacity accounting. It seals a banked block immediately when the only outstanding groups are in that block, allowing writes to start as soon as the pipeline is empty. While an earlier block remains outstanding, the active block can still fill until the existing seal deadline. Completion of the last earlier block wakes the assembler. Publication still follows the same data force, tail checkpoint and completion steps.
+
+On the same Linux/XFS node, each process appended and replayed 1,200 groups of 48 KiB against an 80 MiB banked WAL with the 1 ms seal interval. Each pair ran against a real file with real forces.
+
+| Outstanding groups | Control / idle dispatch pair 1 (groups/s) | Control / idle dispatch pair 2 (groups/s) | P99 control / idle dispatch (ms), both pairs |
+| --- | ---: | ---: | ---: |
+| 1 | 415 / 917 | 400 / 889 | 7.94 / 3.03 and 9.09 / 4.02 |
+| 4 | 1,159 / 1,416 | 1,137 / 1,416 | 9.81 / 11.43 and 8.35 / 9.04 |
+| 12 | 2,440 / 2,259 | 2,291 / 2,665 | 12.41 / 17.22 and 11.88 / 15.67 |
+
+The low-concurrency rate improvement came with faster dispatch. At one outstanding group, force counts were identical. At four and twelve outstanding groups, idle dispatch increased the total force count and both paired p99 measurements. The exact Java 17 candidate passed 155 targeted tests. An NIO/AIO gate confirmed first dispatch while idle despite a long configured deadline, coalescing of two later groups while the preceding block was unforced, and accurate replay. Six process termination cases recovered the expected offsets before the first force and after one or two ACKs. Three repeated NIO/AIO wrap tests each reclaimed over 24 MB through a 4 MiB ring and recovered the retained tail.
+
+### Matched RF1 k3s results at 20 MiB
+
+The fixture ran AutoMQ, component-stream control, idle dispatch, idle dispatch, control and AutoMQ. The four Kafka processes used a 20 MiB object target and the same S3 artifact. The control and candidate storage JAR SHA-256 values were `16b58b81646568b47bd245e67b0ffe63322da5345743f1a59d5b5094c38a9c40` and `c68692e3792d09bae3293b06dc9616f1aa34a168b360c63e9af75761be25db04`. Both runtime classpaths were checked. Each process verified the complete live and replay record streams across three 500,000-record rounds. All four Kafka processes recorded zero early-ACK admissions. The broker and separate client had 2 CPU / 2 GiB limits on shared nodes. The client used RF1, `acks=1` and the previous producer settings.
+
+| Comparison / pair | Write reference / measured (records/s) | Write change | Replay reference / measured (records/s) | Replay change | ACK p99 reference / measured | Live p99 reference / measured |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Idle dispatch vs control / 1 | 48,158 / 47,916 | -0.50% | 45,852 / 47,053 | +2.62% | 2.84 / 3.07 s | 12.59 / 12.99 s |
+| Idle dispatch vs control / 2 | 48,128 / 46,127 | -4.16% | 40,253 / 44,933 | +11.63% | 3.07 / 3.54 s | 13.56 / 13.01 s |
+| Control vs AutoMQ / 1 | 60,006 / 48,158 | -19.74% | 49,868 / 45,852 | -8.05% | 2.48 / 2.84 s | 11.73 / 12.59 s |
+| Control vs AutoMQ / 2 | 57,980 / 48,128 | -16.99% | 51,159 / 40,253 | -21.32% | 2.88 / 3.07 s | 12.11 / 13.56 s |
+
+Idle dispatch increased physical WAL blocks from 14,268 to 16,440 and from 14,605 to 16,426. Groups per durable cohort fell from 2.367 to 2.059 and from 2.327 to 2.066. The effect on block size matched the higher force counts at four and twelve outstanding groups in the isolated probe. Both broker write medians fell and ACK p99 increased by 8.22% and 15.37%. The idle-dispatch production change was withdrawn. The component-stream version remains the local performance candidate. The retained workspace adds a NIO/AIO regression for the byte-identical ambiguous checkpoint images, and its 155 focused tests passed.
+
+The runner exited 0. The dedicated namespace was deleted, and a separate cluster query found zero remaining Pods. The coordinator directory `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-idle-dispatch-1130/` preserves the six process results, 18 validated rounds, runtime hashes, device probes, fault-injection evidence and cleanup record.
+
+### Paired RF1 results for the reclaim monitor
+
+The reclaim candidate moves the pinned reads and validation of the oldest WAL prefix out of the maintenance monitor used by Fetch. Reader drainage, head force and local index removal still run in that order under the monitor. The exact Java 17 candidate passed 208 targeted tests. The new NIO/AIO gate reproduced Fetch timeout on the control during the pinned read and verified successful Fetch during proof, exclusion during the head force and preservation of concurrent appends on the candidate. [Reclaim code and trace](replicated-wal-window-recovery.md#reclaim-proof-outside-the-fetch-monitor)
+
+AutoMQ, control, candidate, candidate, control and AutoMQ ran sequentially on shared k3s nodes. Each Broker and the separate client had 2 CPU / 2 GiB limits. The fixture retained three partitions, RF1, `acks=1`, four producers, 1 KiB uncompressed records, 64 KiB producer batches, `linger.ms=5` and a 20 MiB Kafka object target. Each process completed three rounds of 500,000 measured records with live and replay validation. Kafka's early-ACK count was zero and every run uploaded nonempty objects. The control and candidate storage JAR hashes were `16b58b81646568b47bd245e67b0ffe63322da5345743f1a59d5b5094c38a9c40` and `d9ee3ceb3764f60032699d2bd6f74f2c06bd8a560108e42b3b27b1ccfd468ad8`. Classpath checks verified the JARs per Kafka arm. The candidate replaced the three reclaim-related class families. The two Kafka variants used identical broker and S3 JARs. A missing test-artifact mount on the Broker node delayed the first control's startup after the first AutoMQ run. Artifacts were in place and verified before the first Kafka workload ran.
+
+| Comparison / pair | Produce reference / candidate (records/s) | Change | Replay reference / candidate (records/s) | Change | ACK p99 reference / candidate | Live p99 reference / candidate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reclaim proof vs control / 1 | 49,797 / 49,884 | +0.17% | 44,776 / 45,094 | +0.71% | 3.01 / 2.88 s | 13.12 / 11.60 s |
+| Reclaim proof vs control / 2 | 47,885 / 48,321 | +0.91% | 40,376 / 46,157 | +14.32% | 3.20 / 3.01 s | 13.70 / 13.22 s |
+| Reclaim proof vs AutoMQ / 1 | 61,549 / 49,884 | -18.95% | 45,432 / 45,094 | -0.74% | 2.42 / 2.88 s | 10.54 / 11.60 s |
+| Reclaim proof vs AutoMQ / 2 | 60,740 / 48,321 | -20.45% | 49,458 / 46,157 | -6.68% | 2.62 / 3.01 s | 11.22 / 13.22 s |
+
+Both paired Produce changes were below 1%. Both replay and p99 comparisons favored the candidate against the control, at substantially different magnitudes across pairs. Whole-run Broker throttled periods / total periods were 238/1,466, 265/1,821, 305/1,787, 300/1,795, 313/1,852 and 217/1,485 in run order. Client counts were 47/1,456, 40/1,806, 40/1,776, 45/1,784, 32/1,838 and 55/1,476. Peak sampled Broker memory was 1,306, 1,345, 1,377, 1,370, 1,365 and 1,311 MiB. The workload spans all client phases and ran on shared nodes. The observations support keeping the lock change as a candidate and leave the stable throughput effect open. Kafka still wrote at least 18.9% below AutoMQ.
+
+After the client finished each Kafka process's measured workload, Broker JMX recorded 17,329, 17,329, 17,328 and 17,334 completed Produce requests in run order. The corresponding WAL group totals were 33,081, 33,075, 33,075 and 33,089. With the fixture's three warm-ups and three concurrent replay producers, at least 88.7% of the successful measured Produce requests carried all three partition batches. This constrains the rolling force design's credit budget. The count gives no timing for admission, block formation or barrier overlap. [Request credit calculation](replicated-wal-window-recovery.md#client-credits-and-rolling-barriers)
+
+The runner exited 0. All six test Brokers were deleted after their respective runs. A separate check confirmed deletion of the dedicated namespace and zero remaining test Pods. Raw measurements, artifact fingerprints and monitor results remain on the coordinator under `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-reclaim-proof-1130/`.
+
+## Split-node RF1 and RF2 versus native Kafka at `acks=1`
+
+On November 30, the same Kafka distribution ran the reclaim-monitor candidate with shared storage enabled and the native log path with the storage extension disabled. Every scenario used two Brokers on separate four-core k3s nodes and a client and MinIO on the third node. Each Broker and the client had a 2 CPU / 2 GiB cgroup limit on shared nodes. The three measured partitions always used leaders `[0, 1, 0]`; RF2 added the other Broker as the follower. The topic's `min.insync.replicas` followed RF, with the measured producer using `acks=1` in all four cases. The internal-topic settings stayed fixed across the RF comparison. The client used the earlier four-producer, 1 KiB uncompressed workload with 64 KiB batches and `linger.ms=5`. Each cell measured three rounds of 500,000 records with concurrent live delivery and validated replay plus 5,000 overlapping writes per round. The shared runs used the same NIO ring, 20 MiB upload target, and storage JAR `d9ee3ceb3764f60032699d2bd6f74f2c06bd8a560108e42b3b27b1ccfd468ad8` as the preceding comparison.
+
+| Implementation | RF | Produce (records/s) | Replay (records/s) | ACK p99 | Live p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 1 | 99,442 | 80,653 | 2.328 s | 6.185 s |
+| Shared WAL | 1 | 57,528 | 57,059 | 3.493 s | 9.984 s |
+| Native | 2 | 95,674 | 79,957 | 2.523 s | 4.989 s |
+| Shared WAL | 2 | 40,489 | 56,051 | 4.823 s | 7.399 s |
+
+Each value is the median of three rounds. Shared WAL's Produce was 42.15% below native at RF1 and 57.68% below at RF2. Replay was 29.25% and 29.90% lower. Moving from RF1 to RF2 reduced Produce by 3.79% on native and 29.62% on shared WAL. Replay decreased by 0.86% and 1.77%. The RF2 shared-workload write rounds were 29,512, 40,489 and 43,189 records/s. RF2 native rounds were 76,584, 97,617 and 95,674 records/s. Each cell used one fresh cluster and a fixed run order. The results describe this workload on these shared nodes.
+
+Before each round and after each cell, partition assignment and full ISR matched the fixture. At RF2, the two Brokers cumulatively received 527.5 MB and 1,050.9 MB of replication traffic for shared storage, and 526.9 MB and 1,056.5 MB for native Kafka. Kafka's experimental early-ACK counters were zero for both shared runs. The RF1 shared Brokers recorded 22,055 and 11,530 nonblocking append requests. Both RF2 counters were zero, as the durable async leader path is restricted to RF1 with early ACK disabled. RF2 uses the synchronous shared leader append and follower WAL, with group counts of 26,154 and 18,376 across the two Brokers. The native log follows ordinary Kafka append and flush behavior. The same producer acknowledgement setting leaves different local persistence requirements in the two paths, and `acks=1` does not wait for the follower's durability. [Partition append routing](../../core/src/main/scala/kafka/cluster/Partition.scala#L1237) [Shared append persistence](../../storage/src/main/java/org/apache/kafka/storage/internals/shared/kafka/SharedLogSegment.java#L181)
+
+The sequence was native RF1, shared RF1, shared RF2 and native RF2. A startup check was corrected before measurement. An unmeasured shared RF1 startup then exposed a KRaft cluster ID parsing issue, so the dedicated fixture was recreated after retaining the completed native RF1 data. Both runs used the same client source and topology. The final runner exited 0, and a separate cluster query confirmed the dedicated namespace was deleted with zero remaining test Pods. The archive `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf-acks1-native-matrix-1130/` contains all 12 measured rounds, per-Broker and client cgroup statistics, runtime fingerprints, replication counters, failed startup evidence and cleanup logs.
+
+## Bounded Produce ingress versus AutoMQ at RF1
+
+The candidate permits the next Produce request on an eligible plaintext Broker connection after all pending partitions in its preceding request have reserved WAL space. The Broker retains FIFO replies and the existing durable confirmation. The feature flag is off by default. The local Socket regression passes with reverse-ordered completions, full credit, a deferred non-Produce request and throttling. The final SocketServer suite reported 59 passing tests, two skips and one TCP disconnect timing failure also reproduced with the preceding Broker artifact. [Implementation and boundaries](replicated-wal-window-recovery.md#broker-ingress-candidate)
+
+The 20 MiB fixture ran AutoMQ, disabled, enabled, enabled, disabled and AutoMQ, all with one Broker, RF1, `acks=1`, and 2 CPU / 2 GiB limits on both Broker and separate client. Each process completed three rounds with 500,000 measured 1 KiB records, the same four producers and `linger.ms=5`, plus live and replay validation. All Kafka arms had zero early-ACK admissions. Storage and S3 artifacts stayed fixed. The initial enabled run completed client measurements, then the proof check detected that Broker and Controller gauges with the same processor ID collided. The enabled arm was repeated after scoping the metric to Broker listeners and adding the listener tag. The first disabled arm used Broker SHA-256 `8a4f4c0299b43af91a1c9d7520b3f65a579d2fec242dcf7d177fc82462319a15`. The two final enabled arms and the second disabled arm used `d530cc910639f6c0f2a0916bef60bc52b82abea269601baed09e69fe134b4ee4`. The first disabled arm's data path does not activate either version of the ingress gate. The completed runs checked library hashes and nonempty object uploads. The fixture ran on shared nodes and was recreated during the metrics correction.
+
+| Comparison / pair | Produce reference / candidate (records/s) | Change | Replay reference / candidate (records/s) | Change | ACK p99 reference / candidate | Live p99 reference / candidate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ingress vs disabled / 1 | 48,616 / 52,608 | +8.21% | 43,477 / 44,286 | +1.86% | 2.86 / 2.84 s | 11.37 / 14.22 s |
+| Ingress vs disabled / 2 | 46,320 / 52,472 | +13.28% | 44,447 / 46,148 | +3.83% | 3.03 / 3.18 s | 12.38 / 13.86 s |
+| Ingress vs AutoMQ / 1 | 61,485 / 52,608 | -14.44% | 50,657 / 44,286 | -12.58% | 2.43 / 2.84 s | 10.62 / 14.22 s |
+| Ingress vs AutoMQ / 2 | 59,168 / 52,472 | -11.32% | 45,808 / 46,148 | +0.74% | 2.70 / 3.18 s | 11.07 / 13.86 s |
+
+The two enabled Brokers recorded 4,708 and 4,839 requests overlapping an earlier pending reply. Their maximum durable WAL cohort held 60 partition groups versus 12 in both disabled runs. Whole-run durable cohort counts changed from 14,211 to 13,164 and from 14,158 to 13,183. Whole-run counts include 9,000 synchronous warm-up writes per process and puts during replay. Removing the exact warm-up and bounding the replay write cohorts by the partition-group count puts the mean measured Produce cohort at 288–305 records in the controls and 359–384 records with ingress. The candidate reached the client-credit ceiling in short bursts. Its mean is materially below the modeled 1,701-record cohort for the 27-batch schedule.
+
+Live p99 increased by 25.0% and 12.0% versus the disabled controls. The measured ACK-minus-live-delivery backlog rose from 347,524 to 422,376 records and from 360,953 to 433,779. The fraction of upload batches served from the confirmed buffer fell from 99.82% to 83.63% and from 100% to 79.48%. Upload WAL rereads rose from 58 to 5,418 and from zero to 6,788. These observations show the tradeoff at the higher admitted write rate. They leave buffer eviction, upload scheduling and independent replay demand to be profiled under the same workload. Peak sampled Broker memory was 1,314, 1,354, 1,421, 1,397, 1,369 and 1,310 MiB in run order. The measured write gain supports retaining the path as a default-off candidate while live latency and the write gap remain open.
+
+The final runner exited 0. Each Broker was stopped after its arm and the dedicated namespace was deleted. A separate cluster query found zero remaining test Pods. The coordinator archive `/home/tdops/kafka-ci-work/active-wal-compare.lCbsm9/rf1-produce-pipeline-1130/` preserves the 18 validated rounds, the preliminary arm and monitor correction, runtime fingerprints, WAL counters, object listings and cleanup evidence.
+
+## KSO2 batch slices experiment
+
+The experimental upload part source emitted a DataBlock header followed by batch headers and read-only views of the WAL payloads. It kept the existing pull-based part size and built each block's component list as the store filled the current part. A part boundary could leave an unconsumed tail of the last block. It checksummed privately owned heap storage through the JVM array path, encoded the index once, and used one running CRC for both the body and the full object. Kafka's high-watermark checks, WAL forces, upload PREPARE and COMMIT, and the KSO2 wire bytes were preserved. [AutoMQ composite block writer](https://github.com/AutoMQ/automq/blob/bfb01a2ad27e04b1f057827a30bcfc465ee989aa/s3stream/src/main/java/com/automq/stream/s3/ObjectWriter.java#L163-L189)
+
+Two Java 17 process pairs each packed 128 confirmed 32 KiB batches per object and passed the parts through the existing S3 request-body construction to a local hashing sink. Each process reported three measured rounds of 50 objects after a warm-up. Median worker allocation was 4.78 MB per 4,198,040-byte object in both controls and 0.13 MB in both candidates. Paired median rates were 246.80 / 265.34 and 298.09 / 309.54 MiB/s. All four processes generated the same object SHA-256 and validated the metadata. An AWS SDK loopback check with an injected HTTP 500 verified identical object bytes on retry. The explicit payload CRC test covers bounded slices of writable heap, read-only heap and direct buffers. Across the focused suites, 258 tests passed and the test requiring an external S3 endpoint was aborted by its assumption.
+
+The matched k3s fixture reused RF1, `acks=1`, a single 2 CPU / 2 GiB Broker, a separate 2 CPU / 2 GiB client, the 20 MiB upload target and the existing four producers and `linger.ms=5`. All four Kafka arms enabled Produce ingress. AutoMQ, control, candidate, candidate, control and AutoMQ ran sequentially on shared nodes. Both candidates used storage SHA-256 `587ffc556b7f212bd9ca5dba3cebc0be7ee8ab01c4d44e3b71ef2aa62feef9d9`. The controls used `d9ee3ceb3764f60032699d2bd6f74f2c06bd8a560108e42b3b27b1ccfd468ad8`.
+
+| Comparison / pair | Produce reference / candidate (records/s) | Change | Replay reference / candidate (records/s) | Change | ACK p99 reference / candidate | Live p99 reference / candidate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Batch slices vs control / 1 | 53,942 / 44,330 | -17.82% | 45,217 / 34,585 | -23.51% | 3.04 / 3.44 s | 14.92 / 17.55 s |
+| Batch slices vs control / 2 | 56,976 / 55,242 | -3.04% | 40,880 / 42,006 | +2.76% | 2.72 / 3.12 s | 17.19 / 14.19 s |
+| Control vs AutoMQ / 1 | 56,167 / 53,942 | -3.96% | 49,235 / 45,217 | -8.16% | 3.03 / 3.04 s | 11.20 / 14.92 s |
+| Control vs AutoMQ / 2 | 56,634 / 56,976 | +0.60% | 49,915 / 40,880 | -18.10% | 2.50 / 2.72 s | 12.35 / 17.19 s |
+
+Durable cohorts averaged 2.51–2.60 partition groups in all four Kafka arms. Upload sourced 20.6%–40.6% of its batches from WAL across those arms. Because Produce and ACK p99 both regressed in each pair, the batch-slice source changes were withdrawn. All 18 measured rounds passed record verification. Early-ACK counts were zero in the Kafka arms. The runner exited 0 and the dedicated namespace and Pods were removed. The coordinator archive `rf1-upload-slices-1130` preserves results, CPU and memory samples, artifact checks, object listings, upload counters and cleanup evidence.
+
+## Bound upload index work by the ranges being uploaded
+
+The upload cursor seeks to the end of a contiguous committed remote interval when the interval fully covers its current WAL batch. The WAL lookup at that boundary can still return an intersecting batch. The cursor checks Kafka's high watermark for every returned batch and preserves gaps between remote intervals. The scheduler still validates the remote and WAL revisions before admission. The remote object index stages only newly published or replaced references and validates them against both staged and published ranges. A conflict rejects the full object before any staged primary or alternate reference is published. The published maps and their revision semantics are unchanged.
+
+The previous instrumented k3s run attributed about 471 MB of weighted allocation samples to copying existing remote indexes. A two-pair Java 17 probe started each process with 49,152 remote ranges and added 256 ranges per object. Across three measured rounds of 40 commits, median allocation per commit fell from about 3.08 MB to 0.108 MB. Median commit times were 504 / 86 µs and 534 / 86 µs. The probe verified the published range lookups, coverage frontier and revisions. An independent WAL probe checked a partial boundary, a covered interval and a gap with 24,576 retained batches. With 225 selections per measurement, its two medians fell from 497 to 2.84 ms and 518 to 3.32 ms. These probes isolate metadata work outside the Broker and object store.
+
+On the packaged Java 17 candidate, 285 focused tests passed. Coverage includes multi-partition conflict rollback, alternate references, replays, WAL faults and the upload cursor's boundary and high-watermark checks. A separate differential check replayed 1,920 deterministic multi-partition add and restore operations through both artifacts. The 736 successful publications and 1,184 rejections produced the same digest of outcomes, primary and alternate references, coverage and revisions. The storage artifact adds the cursor and index changes to the previous baseline, with the existing Broker and S3 artifacts.
+
+The k3s comparison used the same RF1 `acks=1` fixture and opposite Kafka pair orders as the batch-slice experiment. Storage SHA-256 was `d9ee3ceb3764f60032699d2bd6f74f2c06bd8a560108e42b3b27b1ccfd468ad8` in both controls and `6e7411b928ab5cf5ca8cfb107dba3ea650615ddaf87240c83f38743a21a6ce33` in both candidates. Runtime fingerprints verified the same Broker and S3 artifacts across Kafka arms. The fixture enabled Produce ingress in all four Kafka arms and recorded zero early-ACK admissions. Each arm measured three 500,000-record rounds on shared nodes, with record validation in both read phases.
+
+| Comparison / pair | Produce reference / candidate (records/s) | Change | Replay reference / candidate (records/s) | Change | ACK p99 reference / candidate | Live p99 reference / candidate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Upload index vs control / 1 | 56,046 / 58,579 | +4.52% | 45,360 / 43,902 | -3.22% | 2.76 / 2.60 s | 15.82 / 13.87 s |
+| Upload index vs control / 2 | 55,458 / 54,411 | -1.89% | 44,302 / 43,446 | -1.93% | 2.84 / 2.95 s | 14.58 / 13.68 s |
+| Upload index vs AutoMQ / 1 | 63,846 / 58,579 | -8.25% | 50,838 / 43,902 | -13.64% | 2.29 / 2.60 s | 11.99 / 13.87 s |
+| Upload index vs AutoMQ / 2 | 57,153 / 54,411 | -4.80% | 49,706 / 43,446 | -12.59% | 2.73 / 2.95 s | 11.35 / 13.68 s |
+
+Live p99 improved by 12.29% and 6.14% versus the working baseline. Produce moved in different directions and both replay medians were lower. Upload WAL batch reads fell from 10,233 to 7,448 and from 6,811 to 6,264. Peak sampled Broker working sets were 1,660 / 1,558 MiB and 1,597 / 1,612 MiB in paired control and candidate order. The upload index change remains a local candidate based on the bounded index work and lower live p99. Replay and consistent Produce gains remain open. The pipeline setting remains experimental and off by default.
+
+The runner exited 0. All 18 rounds passed validation, all six Brokers were stopped and the dedicated namespace was deleted. A separate cluster query found zero test Pods from either experiment. Exact artifact hashes, result records, CPU and memory samples, WAL metrics, object listings, and teardown evidence are preserved under `rf1-upload-seek-1130` in the same coordinator archive.

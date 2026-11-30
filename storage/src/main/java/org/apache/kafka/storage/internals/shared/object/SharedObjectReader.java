@@ -22,12 +22,15 @@ import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CancellationException;
+import java.util.function.Supplier;
 import java.util.zip.CRC32C;
 
 public final class SharedObjectReader {
@@ -40,8 +43,15 @@ public final class SharedObjectReader {
     private static final int REQUEST_CACHE_SLOTS = 8;
     private static final int REQUEST_INDEX_MAX_BYTES = 64 * 1024;
     private static final int REQUEST_INDEX_MAX_ENTRIES = 1024;
+    private static final int MIN_SEQUENTIAL_FETCH_BYTES = 64 * 1024;
+    private static final int MAX_READ_AHEAD_BLOCKS = 2;
+    private static final int MAX_TRACKED_PARTITIONS = 1024;
+    private static final int MAX_READ_AHEAD_GETS = 4;
+    private final LinkedHashMap<SharedPartitionId, FetchPosition> nextFetchOffsets = new LinkedHashMap<>();
+    private final Semaphore readAheadSlots = new Semaphore(MAX_READ_AHEAD_GETS);
     private final Semaphore requestCacheSlots = new Semaphore(REQUEST_CACHE_SLOTS);
     private final ObjectStore objectStore;
+    private final boolean ownsReadRanges;
     private final ActiveCommittedObjectReads physicalReads;
     private final RemoteObjectIndex remoteIndex;
     private final StreamObjectIndexReader indexReader;
@@ -78,9 +88,8 @@ public final class SharedObjectReader {
         ActiveCommittedObjectReads physicalReads
     ) {
         this.physicalReads = Objects.requireNonNull(physicalReads, "physicalReads");
-        this.objectStore = physicalReads.trackingReaderStore(
-            Objects.requireNonNull(objectStore, "objectStore")
-        );
+        this.ownsReadRanges = Objects.requireNonNull(objectStore, "objectStore").ownsReadRanges();
+        this.objectStore = physicalReads.trackingReaderStore(objectStore);
         this.remoteIndex = Objects.requireNonNull(remoteIndex, "remoteIndex");
         this.indexReader = new StreamObjectIndexReader(this.objectStore);
         this.indexCache = new StreamObjectIndexCache(indexCacheEntries);
@@ -97,12 +106,94 @@ public final class SharedObjectReader {
         return read(partition, offset, null);
     }
 
+    private record FetchPosition(long offset, int leaderEpoch) { }
+
+    /**
+     * After two adjacent remote Fetches, overlap the next Fetch with delivery of this one.
+     * Only cached COMMITTED indexes can start I/O. Demand still acquires its own read lease.
+     */
+    public void completedRemoteFetch(SharedPartitionId partition, long first, long last, int epoch, int bytesRead) {
+        if (last == Long.MAX_VALUE || bytesRead < MIN_SEQUENTIAL_FETCH_BYTES ||
+            !dataBlockCache.canRetainReadAhead(REQUEST_CACHE_BYTES)) {
+            return;
+        }
+        long next = last + 1;
+        if (!continuesRemoteFetch(partition, first, next, epoch)) return;
+
+        int remaining = Math.min(bytesRead, REQUEST_CACHE_BYTES);
+        for (int issued = 0; issued < MAX_READ_AHEAD_BLOCKS && remaining > 0;) {
+            var reference = remoteIndex.find(partition, next).orElse(null);
+            var block = cachedReadAheadBlock(reference, next, epoch);
+            if (block == null) return;
+            if (block.offsets().startOffset() == next) {
+                if (block.blockLength() > REQUEST_CACHE_BYTES || !readAheadSlots.tryAcquire()) return;
+                prefetchForNextFetch(reference, block);
+                remaining -= block.blockLength();
+                issued++;
+            } else if (next != last + 1) {
+                // An overlapping descriptor from a different object is not a contiguous block boundary.
+                return;
+            }
+            // The first lookup may land inside the block already returned to the caller.
+            next = block.offsets().endOffset();
+        }
+    }
+
+    private boolean continuesRemoteFetch(SharedPartitionId partition, long first, long next, int epoch) {
+        synchronized (nextFetchOffsets) {
+            FetchPosition previous = nextFetchOffsets.remove(partition);
+            nextFetchOffsets.put(partition, new FetchPosition(next, epoch));
+            if (nextFetchOffsets.size() > MAX_TRACKED_PARTITIONS) {
+                nextFetchOffsets.remove(nextFetchOffsets.keySet().iterator().next());
+            }
+            return previous != null && previous.offset() == first && previous.leaderEpoch() == epoch;
+        }
+    }
+
+    private StreamObjectFormat.DataBlockIndexEntry cachedReadAheadBlock(RemoteObjectIndex.RangeReference reference,
+                                                                       long next, int epoch) {
+        if (reference == null || !reference.hasObjectDescriptor() || reference.range().leaderEpoch() != epoch ||
+            reference.range().offsets().startOffset() != next) {
+            return null;
+        }
+        var index = indexCache.cached(reference);
+        if (index.isEmpty() || index.get().entries().size() > REQUEST_INDEX_MAX_ENTRIES) return null;
+        try {
+            return findIndexedBlock(index.get(), reference.range());
+        } catch (IOException invalidIndex) {
+            // Demand can surface corruption and retry an equivalent COMMITTED copy.
+            return null;
+        }
+    }
+
+    private void prefetchForNextFetch(RemoteObjectIndex.RangeReference reference,
+                                      StreamObjectFormat.DataBlockIndexEntry block) {
+        boolean pending = false;
+        try {
+            var read = dataBlockCache.prefetch(reference, block, () -> loadDataBlock(reference, block), true);
+            if (read != null) {
+                read.completion().whenComplete((ignored, failure) -> {
+                    read.release();
+                    readAheadSlots.release();
+                });
+                pending = true;
+            }
+        } finally {
+            if (!pending) readAheadSlots.release();
+        }
+    }
+
     int availableRequestCacheSlots() {
         return requestCacheSlots.availablePermits();
     }
 
     public ReadSession openReadSession() {
-        return new ReadSession(this, requestCacheSlots.tryAcquire() ? requestCacheSlots : null);
+        return openReadSession(-1);
+    }
+
+    /** Allow one speculative DataBlock read within the already selected remote Fetch range. */
+    public ReadSession openReadSession(long lastSelectedOffset) {
+        return new ReadSession(this, requestCacheSlots.tryAcquire() ? requestCacheSlots : null, lastSelectedOffset);
     }
 
     /** A bounded, request-scoped block reuse cache; it never changes the configured shared cache. */
@@ -110,15 +201,38 @@ public final class SharedObjectReader {
         private final SharedObjectReader owner;
         private final Semaphore slots;
         private final StreamObjectDataBlockCache cache;
+        private final long lastSelectedOffset;
         private CompletableFuture<?> inFlight = CompletableFuture.completedFuture(null);
         private IndexKey indexKey;
         private CompletableFuture<Optional<StreamObjectIndexReader.IndexSnapshot>> indexFuture;
+        private StreamObjectDataBlockCache.Prefetch prefetched;
+        private IdentityHashMap<StreamObjectDataBlockReader.DataBlockSnapshot, Boolean> returnedBlocks;
+        private long retainedBytes;
+        private boolean prefetchStarted;
         private boolean closed;
 
-        private ReadSession(SharedObjectReader owner, Semaphore slots) {
+        private ReadSession(SharedObjectReader owner, Semaphore slots, long lastSelectedOffset) {
             this.owner = owner;
             this.slots = slots;
             this.cache = slots == null ? null : new StreamObjectDataBlockCache(REQUEST_CACHE_BYTES);
+            this.lastSelectedOffset = lastSelectedOffset;
+            if (lastSelectedOffset >= 0 && owner.ownsReadRanges) {
+                returnedBlocks = new IdentityHashMap<>();
+            }
+        }
+
+        private synchronized void recordReturnedBlock(StreamObjectDataBlockReader.DataBlockSnapshot block, int bytes) {
+            if (returnedBlocks == null || closed || returnedBlocks.put(block, Boolean.TRUE) != null) return;
+            retainedBytes += bytes;
+            if (retainedBytes > 2L * REQUEST_CACHE_BYTES) returnedBlocks = null;
+        }
+
+        private synchronized void recordDirectRead() {
+            returnedBlocks = null;
+        }
+
+        public synchronized boolean canReuseReturnedBatches(int selectedBytes) {
+            return returnedBlocks != null && !returnedBlocks.isEmpty() && retainedBytes <= 2L * selectedBytes;
         }
 
         private synchronized void requireOpenOwner(SharedObjectReader reader) {
@@ -133,7 +247,7 @@ public final class SharedObjectReader {
         private synchronized CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot> get(
             RemoteObjectIndex.RangeReference reference,
             StreamObjectFormat.DataBlockIndexEntry block,
-            java.util.function.Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> loader
+            Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> loader
         ) {
             if (closed) {
                 return CompletableFuture.failedFuture(new IllegalStateException("read session is closed"));
@@ -146,6 +260,26 @@ public final class SharedObjectReader {
             return result;
         }
 
+        private synchronized boolean canPrefetch(long nextOffset) {
+            return !closed && slots != null && !prefetchStarted && nextOffset <= lastSelectedOffset;
+        }
+
+        private synchronized void prefetch(RemoteObjectIndex.RangeReference reference,
+                                          StreamObjectFormat.DataBlockIndexEntry block) {
+            if (!canPrefetch(block.offsets().startOffset()) || block.blockLength() > REQUEST_CACHE_BYTES) {
+                return;
+            }
+            prefetchStarted = true;
+            prefetched = owner.dataBlockCache.prefetch(reference, block, () -> owner.loadDataBlock(reference, block));
+            if (prefetched != null) {
+                inFlight = CompletableFuture.allOf(inFlight, prefetched.completion().handle((value, failure) -> null));
+            }
+        }
+
+        private synchronized boolean isClosed() {
+            return closed;
+        }
+
         private synchronized CompletableFuture<Optional<StreamObjectIndexReader.IndexSnapshot>> index(
             RemoteObjectIndex.RangeReference reference,
             java.util.function.Supplier<CompletableFuture<Optional<StreamObjectIndexReader.IndexSnapshot>>> loader
@@ -156,7 +290,7 @@ public final class SharedObjectReader {
             if (slots == null) {
                 return loader.get();
             }
-            IndexKey key = new IndexKey(reference.objectId(), reference.objectSize(), reference.objectChecksum());
+            IndexKey key = IndexKey.from(reference);
             if (key.equals(indexKey) && indexFuture != null) {
                 return indexFuture.thenApply(value -> value);
             }
@@ -178,6 +312,9 @@ public final class SharedObjectReader {
         }
 
         private record IndexKey(long objectId, long objectSize, long objectChecksum) {
+            private static IndexKey from(RemoteObjectIndex.RangeReference reference) {
+                return new IndexKey(reference.objectId(), reference.objectSize(), reference.objectChecksum());
+            }
         }
 
         @Override
@@ -190,7 +327,12 @@ public final class SharedObjectReader {
                 indexFuture = null;
                 indexKey = null;
                 if (slots != null) {
-                    inFlight.whenComplete((v, e) -> slots.release());
+                    var held = prefetched;
+                    prefetched = null;
+                    inFlight.whenComplete((v, e) -> {
+                        if (held != null) held.release();
+                        slots.release();
+                    });
                 }
             }
         }
@@ -306,7 +448,7 @@ public final class SharedObjectReader {
         final CompletableFuture<Optional<ByteBuffer>> result;
         try {
             result = Objects.requireNonNull(
-                reference.hasObjectDescriptor() ? readIndexed(reference, session) : readDirect(reference),
+                reference.hasObjectDescriptor() ? readIndexed(reference, session) : readDirect(reference, session),
                 "remote read returned null future"
             );
         } catch (Throwable failure) {
@@ -325,7 +467,7 @@ public final class SharedObjectReader {
             ? load.get() : session.index(reference, load);
         return index.thenCompose(snapshot -> {
             if (snapshot.isEmpty()) {
-                return readDirect(reference);
+                return readDirect(reference, session);
             }
             StreamObjectFormat.DataBlockIndexEntry block;
             try {
@@ -333,7 +475,18 @@ public final class SharedObjectReader {
             } catch (IOException e) {
                 return CompletableFuture.failedFuture(corruption(reference, e));
             }
-            return readDataBlock(reference, block, session);
+            var result = readDataBlock(reference, block, session);
+            long nextOffset = block.offsets().endOffset();
+            if (session != null && !result.isDone() && session.canPrefetch(nextOffset)) {
+                for (var next : snapshot.get().entries()) {
+                    if (next.offsets().startOffset() == nextOffset && next.partition().equals(block.partition()) &&
+                        next.leaderEpoch() == block.leaderEpoch()) {
+                        session.prefetch(reference, next);
+                        break;
+                    }
+                }
+            }
+            return result;
         });
     }
 
@@ -342,13 +495,23 @@ public final class SharedObjectReader {
         StreamObjectFormat.DataBlockIndexEntry block,
         ReadSession session
     ) {
-        java.util.function.Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> load =
-            () -> dataBlockCache.get(reference, block, () -> loadDataBlock(reference, block));
+        Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> physical =
+            () -> loadDataBlock(reference, block);
+        Supplier<CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot>> load =
+            () -> dataBlockCache.get(reference, block, physical, failure -> {
+                if (unwrapCompletion(failure) instanceof Error) return CompletableFuture.failedFuture(failure);
+                if (session != null && session.isClosed()) {
+                    return CompletableFuture.failedFuture(new CancellationException("Read session closed during prefetch"));
+                }
+                return dataBlockCache.get(reference, block, physical);
+            });
         CompletableFuture<StreamObjectDataBlockReader.DataBlockSnapshot> result = session == null
             ? load.get() : session.get(reference, block, load);
         return result.thenApply(snapshot -> {
             try {
-                return Optional.of(snapshot.batch(reference.range()));
+                ByteBuffer batch = snapshot.batch(reference.range());
+                if (session != null) session.recordReturnedBlock(snapshot, block.blockLength());
+                return Optional.of(batch);
             } catch (IOException e) {
                 throw new CompletionException(corruption(reference, e));
             }
@@ -378,7 +541,7 @@ public final class SharedObjectReader {
             });
     }
 
-    private CompletableFuture<Optional<ByteBuffer>> readDirect(RemoteObjectIndex.RangeReference reference) {
+    private CompletableFuture<Optional<ByteBuffer>> readDirect(RemoteObjectIndex.RangeReference reference, ReadSession session) {
         SharedObjectRange range = reference.range();
         CompletableFuture<ByteBuffer> bytesFuture;
         try {
@@ -411,6 +574,7 @@ public final class SharedObjectReader {
                     )
                 ));
             }
+            if (session != null) session.recordDirectRead();
             return Optional.of(bytes.asReadOnlyBuffer());
         });
     }

@@ -139,9 +139,12 @@ public final class RemoteObjectIndex {
         Objects.requireNonNull(incoming, "range reference");
         SharedObjectRange range = incoming.range();
         SharedPartitionId partition = range.partition();
-        NavigableMap<Long, RangeReference> staged =
-            stagedByPartition.computeIfAbsent(partition, this::copyExistingRanges);
+        NavigableMap<Long, RangeReference> staged = stagedByPartition.computeIfAbsent(partition, ignored -> new TreeMap<>());
         RangeReference overlapping = overlappingReference(staged, range.offsets());
+        if (overlapping == null) {
+            // Staged replacements preserve their exact logical range, so a staged match takes precedence.
+            overlapping = overlappingReference(byPartition.get(partition), range.offsets());
+        }
         if (overlapping == null) {
             staged.put(range.offsets().startOffset(), incoming);
             updates.add(incoming);
@@ -174,12 +177,17 @@ public final class RemoteObjectIndex {
         // lowest object IDs after metadata replay, independent of order.
         SharedObjectRange range = incoming.range();
         NavigableMap<Long, RangeReference> alternatives = stagedAlternates.computeIfAbsent(
-            range.partition(), this::copyExistingAlternates
+            range.partition(), ignored -> new TreeMap<>()
         );
-        RangeReference previous = alternatives.get(range.offsets().startOffset());
+        long startOffset = range.offsets().startOffset();
+        RangeReference previous = alternatives.get(startOffset);
+        if (previous == null) {
+            NavigableMap<Long, RangeReference> published = alternates.get(range.partition());
+            previous = published == null ? null : published.get(startOffset);
+        }
         RangeReference next = previous == null ? other : mergeEquivalentReference(previous, other);
         if (next != previous) {
-            alternatives.put(range.offsets().startOffset(), next);
+            alternatives.put(startOffset, next);
             alternateUpdates.add(next);
         }
     }
@@ -380,28 +388,13 @@ public final class RemoteObjectIndex {
         return revision == null ? 0L : revision.get();
     }
 
-    private NavigableMap<Long, RangeReference> copyExistingRanges(SharedPartitionId partition) {
-        return copyExisting(byPartition.get(partition));
-    }
-
-    private NavigableMap<Long, RangeReference> copyExistingAlternates(SharedPartitionId partition) {
-        return copyExisting(alternates.get(partition));
-    }
-
-    private static NavigableMap<Long, RangeReference> copyExisting(
-        NavigableMap<Long, RangeReference> existing
-    ) {
-        NavigableMap<Long, RangeReference> staged = new TreeMap<>();
-        if (existing != null) {
-            staged.putAll(existing);
-        }
-        return staged;
-    }
-
     private static RangeReference overlappingReference(
         NavigableMap<Long, RangeReference> ranges,
         OffsetRange offsets
     ) {
+        if (ranges == null) {
+            return null;
+        }
         Map.Entry<Long, RangeReference> floor = ranges.floorEntry(offsets.startOffset());
         if (floor != null && overlaps(floor.getValue().range().offsets(), offsets)) {
             return floor.getValue();

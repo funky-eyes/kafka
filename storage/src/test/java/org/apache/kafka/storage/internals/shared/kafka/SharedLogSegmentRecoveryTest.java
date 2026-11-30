@@ -17,12 +17,14 @@
 package org.apache.kafka.storage.internals.shared.kafka;
 
 import org.apache.kafka.common.compress.Compression;
+import org.apache.kafka.common.network.TransferableChannel;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.record.internal.SimpleRecord;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.storage.internals.log.FetchDataInfo;
 import org.apache.kafka.storage.internals.log.LogConfig;
 import org.apache.kafka.storage.internals.log.LogFileUtils;
+import org.apache.kafka.storage.internals.log.LogOffsetMetadata;
 import org.apache.kafka.storage.internals.shared.SharedStorageEngine;
 import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
 import org.apache.kafka.storage.internals.shared.wal.FileSharedWal;
@@ -35,15 +37,22 @@ import java.nio.ReadOnlyBufferException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class SharedLogSegmentRecoveryTest {
     private static final SharedPartitionId PARTITION = new SharedPartitionId(1L, 2L, 0);
@@ -51,6 +60,52 @@ class SharedLogSegmentRecoveryTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void ownedRemoteFetchSendsTheSameBatchesAcrossPartialWrites() throws Exception {
+        byte[] payload = new byte[40 * 1024];
+        MemoryRecords first = MemoryRecords.withRecords(0L, Compression.NONE, 7, new SimpleRecord(payload));
+        MemoryRecords second = MemoryRecords.withRecords(1L, Compression.NONE, 7, new SimpleRecord(payload));
+        int size = first.sizeInBytes() + second.sizeInBytes();
+        var batches = new SharedStorageEngine.BatchReadResult(0L, List.of(first.buffer(), second.buffer()),
+            size, false, false, true);
+        var fetched = SharedLogSegment.materializeFetch(new LogOffsetMetadata(0L), batches);
+        var records = assertInstanceOf(SharedFetchRecords.class, fetched.records);
+        assertEquals(size, records.sizeInBytes());
+        assertEquals(1L, records.lastBatch().orElseThrow().lastOffset());
+        assertEquals(1L, records.slice(first.sizeInBytes(), Integer.MAX_VALUE).batchIterator().next().baseOffset());
+
+        ByteBuffer expected = ByteBuffer.allocate(size).put(first.buffer()).put(second.buffer()).flip();
+        assertEquals(expected, records.materialize().buffer());
+        ByteBuffer actual = ByteBuffer.allocate(size);
+        var channel = mock(TransferableChannel.class);
+        var pending = new AtomicBoolean();
+        when(channel.write(any(ByteBuffer[].class), anyInt(), anyInt())).thenAnswer(invocation -> {
+            ByteBuffer[] views = invocation.getArgument(0);
+            int offset = invocation.getArgument(1);
+            int count = invocation.getArgument(2);
+            int budget = 9_973;
+            for (int i = offset; i < offset + count && budget > 0; i++) {
+                int copied = Math.min(budget, views[i].remaining());
+                actual.put(views[i].slice(views[i].position(), copied));
+                views[i].position(views[i].position() + copied);
+                budget -= copied;
+            }
+            if (!actual.hasRemaining()) pending.set(true);
+            return (long) (9_973 - budget);
+        });
+        when(channel.hasPendingWrites()).thenAnswer(invocation -> pending.get());
+        when(channel.write(any(ByteBuffer.class))).thenAnswer(invocation -> {
+            assertFalse(((ByteBuffer) invocation.getArgument(0)).hasRemaining());
+            pending.set(false);
+            return 0;
+        });
+        var send = records.toSend();
+        for (int i = 0; !send.completed() && i < 20; i++) send.writeTo(channel);
+        assertTrue(send.completed());
+        assertEquals(expected, actual.flip());
+        assertEquals(expected, records.materialize().buffer(), "sending must not advance the stored views");
+    }
 
     @Test
     void cachedSingleBatchFetchKeepsAnImmutableViewAfterClose() throws Exception {

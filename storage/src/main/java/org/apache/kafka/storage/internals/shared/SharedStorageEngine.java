@@ -22,6 +22,7 @@ import org.apache.kafka.storage.internals.shared.metadata.RemoteObjectIndex;
 import org.apache.kafka.storage.internals.shared.metadata.SharedObjectMetadata;
 import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
 import org.apache.kafka.storage.internals.shared.object.SharedObjectReader;
+import org.apache.kafka.storage.internals.shared.wal.CoordinatedRingWalAdapter;
 import org.apache.kafka.storage.internals.shared.wal.PartitionWalIndex;
 import org.apache.kafka.storage.internals.shared.wal.RemoteCoverageWalReclaimPolicy;
 import org.apache.kafka.storage.internals.shared.wal.SharedWal;
@@ -60,6 +61,7 @@ import java.util.function.LongFunction;
  */
 public final class SharedStorageEngine implements AutoCloseable {
     private static final int DEFAULT_LOCAL_CACHE_BYTES = 16 * 1024 * 1024;
+    private static final int CONFIRMED_BATCH_BUFFER_BYTES = 64 * 1024 * 1024;
     private static final int CACHE_ENTRY_OVERHEAD = 128;
     private final SharedWal wal;
     private final PartitionWalIndex walIndex = new PartitionWalIndex();
@@ -71,6 +73,9 @@ public final class SharedStorageEngine implements AutoCloseable {
     private final LongAdder localCacheHits = new LongAdder();
     private final LongAdder localCacheMisses = new LongAdder();
     private final LongAdder localCacheEvictions = new LongAdder();
+    private final LongAdder uploadBufferHits = new LongAdder();
+    private final LongAdder uploadWalBatches = new LongAdder();
+    private final ConfirmedBatchBuffer confirmedBatches;
     private final RemoteObjectIndex remoteIndex = new RemoteObjectIndex();
     private final LocalRemoteObjectCheckpoint remoteCheckpoint;
     private final ConcurrentLinkedQueue<SharedObjectMetadata> pendingRemoteCheckpoints = new ConcurrentLinkedQueue<>();
@@ -97,17 +102,24 @@ public final class SharedStorageEngine implements AutoCloseable {
         // Backends must explicitly support cache-hit lifecycle validation.
         // RotatingFileSharedWal already has its own confirmed-record cache.
         this(wal, remoteCheckpoint,
-            Objects.requireNonNull(wal, "wal").supportsCachedRead() ? DEFAULT_LOCAL_CACHE_BYTES : 0);
+            Objects.requireNonNull(wal, "wal").supportsCachedRead() ? DEFAULT_LOCAL_CACHE_BYTES : 0,
+            wal instanceof CoordinatedRingWalAdapter ? CONFIRMED_BATCH_BUFFER_BYTES : 0);
     }
 
     SharedStorageEngine(SharedWal wal, LocalRemoteObjectCheckpoint remoteCheckpoint, int localCacheLimit)
         throws IOException {
+        this(wal, remoteCheckpoint, localCacheLimit, 0);
+    }
+
+    SharedStorageEngine(SharedWal wal, LocalRemoteObjectCheckpoint remoteCheckpoint, int localCacheLimit,
+                        int confirmedBufferLimit) throws IOException {
         if (localCacheLimit < 0) {
             throw new IllegalArgumentException("localCacheLimit must not be negative");
         }
         this.wal = Objects.requireNonNull(wal, "wal");
         this.remoteCheckpoint = remoteCheckpoint;
         this.localCacheLimit = localCacheLimit;
+        this.confirmedBatches = new ConfirmedBatchBuffer(wal.supportsCachedRead() ? confirmedBufferLimit : 0);
         try {
             if (remoteCheckpoint != null) {
                 remoteIndex.restore(remoteCheckpoint.references());
@@ -177,7 +189,15 @@ public final class SharedStorageEngine implements AutoCloseable {
     }
 
     public long localCacheBytes() {
-        return localCacheBytes;
+        return localCacheBytes + confirmedBatches.bytes();
+    }
+
+    public long uploadBufferHitCount() {
+        return uploadBufferHits.sum();
+    }
+
+    public long uploadWalBatchCount() {
+        return uploadWalBatches.sum();
     }
 
     public CompletableFuture<WalLocation> appendData(
@@ -221,7 +241,7 @@ public final class SharedStorageEngine implements AutoCloseable {
         }
 
         List<WalRecord> records = new ArrayList<>(batches.size());
-        boolean cacheEnabled = localCacheLimit > CACHE_ENTRY_OVERHEAD;
+        boolean cacheEnabled = localCacheLimit > CACHE_ENTRY_OVERHEAD || confirmedBatches.enabled();
         boolean singleExact = cacheEnabled && batches.size() == 1 && batches.get(0).exactHeapStorage;
         boolean[] exactHeapStorage = cacheEnabled && batches.size() > 1 ? new boolean[batches.size()] : null;
         long priorLastOffset = -1L;
@@ -250,6 +270,7 @@ public final class SharedStorageEngine implements AutoCloseable {
         // The backend cannot change the members while the future is pending.
         List<WalRecord> immutableRecords = List.copyOf(records);
         long cacheGeneration = localCacheGeneration.get();
+        long bufferGeneration = confirmedBatches.generation();
         CompletableFuture<Void> reserved = new CompletableFuture<>();
         CompletableFuture<List<WalLocation>> durable = walIndex.trackDurableWrite(walKey(partition), () -> {
             SharedWal.AppendSubmission submission;
@@ -270,8 +291,8 @@ public final class SharedStorageEngine implements AutoCloseable {
                     for (int i = 0; i < published.size(); i++) {
                         WalLocation location = published.get(i);
                         if (walIndex.find(walKey(partition), location.firstOffset()).filter(location::equals).isPresent()) {
-                            cacheLocalBatch(partition, location, immutableRecords.get(i), cacheGeneration,
-                                exactHeapStorage == null ? singleExact : exactHeapStorage[i]);
+                            cacheConfirmedBatch(partition, location, immutableRecords.get(i),
+                                exactHeapStorage == null ? singleExact : exactHeapStorage[i], cacheGeneration, bufferGeneration);
                         }
                     }
                 }
@@ -279,6 +300,15 @@ public final class SharedStorageEngine implements AutoCloseable {
             });
         });
         return new OwnedBatchSubmission(reserved, durable);
+    }
+
+    private void cacheConfirmedBatch(SharedPartitionId partition, WalLocation location, WalRecord record,
+                                     boolean exact, long cacheGeneration, long bufferGeneration) {
+        if (exact && confirmedBatches.enabled() &&
+            confirmedBatches.retain(partition, location, record, bufferGeneration)) {
+            return;
+        }
+        cacheLocalBatch(partition, location, record, cacheGeneration, exact);
     }
 
     private static void setExactStorage(boolean[] storage, int index, boolean exact) {
@@ -423,9 +453,9 @@ public final class SharedStorageEngine implements AutoCloseable {
             return new BatchReadResult(selected.firstOffset(), List.of(), 0, selected.firstBatchIncomplete());
         LocalBatchRead local = readSelectedLocalBatches(partition, selected.batches());
         List<ByteBuffer> payloads = local.payloads();
-        resolveRemoteBatches(partition, selected.batches(), payloads);
+        boolean reusableRemoteBatches = resolveRemoteBatches(partition, selected.batches(), payloads, selected.bytes());
         return new BatchReadResult(selected.firstOffset(), List.copyOf(payloads), selected.bytes(), false,
-            local.reusableSingleBatch());
+            local.reusableSingleBatch(), reusableRemoteBatches);
     }
 
     private record SelectedBatch(long firstOffset, long lastOffset, int leaderEpoch, int payloadLength,
@@ -542,44 +572,50 @@ public final class SharedStorageEngine implements AutoCloseable {
                     payloads.set(localIndexes.get(i), records.get(i).payload().asReadOnlyBuffer());
                 }
                 if (selected.size() == 1 && locations.size() == 1) {
-                    synchronized (localCacheLock) {
-                        // Only cache entries have independently owned, exact-sized storage.
-                        // A freshly decoded WAL record may retain a much larger block.
-                        reusableSingleBatch = localCache.get(new LocalCacheKey(partition, locations.get(0))) == records.get(0);
-                    }
+                    // Cache entries own exact-sized backing storage independently of their WAL block.
+                    reusableSingleBatch = cachedLocalBatch(partition, locations.get(0)) == records.get(0);
                 }
             }
         }
         return new LocalBatchRead(payloads, reusableSingleBatch);
     }
 
-    private void resolveRemoteBatches(SharedPartitionId partition, List<SelectedBatch> selected,
-                                      List<ByteBuffer> payloads) throws IOException {
-        try (SharedObjectReader.ReadSession session = payloads.contains(null) ? openReadSession() : null) {
+    private boolean resolveRemoteBatches(SharedPartitionId partition, List<SelectedBatch> selected,
+                                         List<ByteBuffer> payloads, int bytesRead) throws IOException {
+        SharedObjectReader reader = payloads.contains(null) ? remoteReader : null;
+        // Speculate only when there is no local batch to serve within this Fetch.
+        long readaheadEnd = reader != null && selected.size() > 1 && payloads.stream().allMatch(Objects::isNull)
+            ? selected.get(selected.size() - 1).lastOffset() : -1;
+        boolean reusable = false;
+        try (SharedObjectReader.ReadSession session = reader == null ? null : reader.openReadSession(readaheadEnd)) {
             for (int i = 0; i < selected.size(); i++) {
                 SelectedBatch metadata = selected.get(i);
                 ByteBuffer bytes = payloads.get(i);
                 if (bytes == null) {
-                    SharedObjectReader reader = remoteReader;
                     bytes = reader == null ? null : awaitRemote(reader.readExact(partition, metadata.firstOffset(),
                         metadata.lastOffset(), metadata.leaderEpoch(), metadata.payloadLength(), session)).orElse(null);
                 }
-                if (bytes == null) {
-                    throw new IOException("Shared batch payload is unavailable from both WAL and remote storage at offset " +
-                        metadata.firstOffset());
-                }
-                if (bytes.remaining() != metadata.payloadLength()) {
-                    throw new IOException("Shared batch payload length mismatch at offset " + metadata.firstOffset() +
-                        ": expected=" + metadata.payloadLength() + ", actual=" + bytes.remaining());
-                }
-                payloads.set(i, bytes.asReadOnlyBuffer());
+                payloads.set(i, checkedBatchPayload(metadata, bytes));
             }
+            if (readaheadEnd >= 0) reusable = session.canReuseReturnedBatches(bytesRead);
         }
+        if (readaheadEnd >= 0) {
+            reader.completedRemoteFetch(partition, selected.get(0).firstOffset(), readaheadEnd,
+                selected.get(selected.size() - 1).leaderEpoch(), bytesRead);
+        }
+        return reusable;
     }
 
-    private SharedObjectReader.ReadSession openReadSession() {
-        SharedObjectReader reader = remoteReader;
-        return reader == null ? null : reader.openReadSession();
+    private static ByteBuffer checkedBatchPayload(SelectedBatch batch, ByteBuffer bytes) throws IOException {
+        if (bytes == null) {
+            throw new IOException("Shared batch payload is unavailable from both WAL and remote storage at offset " +
+                batch.firstOffset());
+        }
+        if (bytes.remaining() != batch.payloadLength()) {
+            throw new IOException("Shared batch payload length mismatch at offset " + batch.firstOffset() +
+                ": expected=" + batch.payloadLength() + ", actual=" + bytes.remaining());
+        }
+        return bytes.asReadOnlyBuffer();
     }
 
     public List<WalLocation> localLocations(
@@ -669,10 +705,7 @@ public final class SharedStorageEngine implements AutoCloseable {
         List<Integer> missingIndexes = new ArrayList<>();
         boolean hasCacheHit = false;
         for (int i = 0; i < locations.size(); i++) {
-            WalRecord cached;
-            synchronized (localCacheLock) {
-                cached = localCache.get(new LocalCacheKey(partitions.get(i), locations.get(i)));
-            }
+            WalRecord cached = cachedLocalBatch(partitions.get(i), locations.get(i));
             if (cached == null) {
                 localCacheMisses.increment();
                 misses.add(locations.get(i));
@@ -705,6 +738,14 @@ public final class SharedStorageEngine implements AutoCloseable {
             }
         }
         return records;
+    }
+
+    private WalRecord cachedLocalBatch(SharedPartitionId partition, WalLocation location) {
+        WalRecord confirmed = confirmedBatches.enabled() ? confirmedBatches.get(partition, location) : null;
+        if (confirmed != null) return confirmed;
+        synchronized (localCacheLock) {
+            return localCache.get(new LocalCacheKey(partition, location));
+        }
     }
 
     private void cacheLocalBatch(SharedPartitionId partition, WalLocation location, WalRecord record,
@@ -862,6 +903,45 @@ public final class SharedStorageEngine implements AutoCloseable {
         return (long) selectedBytes + payloadLength <= maxBytes;
     }
 
+    /**
+     * Take immutable confirmed bodies for an object DataBlock. Read only the remaining locations
+     * from the WAL and keep cold upload misses out of the append buffer.
+     */
+    public List<WalRecord> readUploadBlock(List<UploadCandidate> candidates) throws IOException {
+        if (!confirmedBatches.enabled()) {
+            return readLocalLocations(candidates.stream().map(UploadCandidate::location).toList());
+        }
+        synchronized (walMaintenanceLock) {
+            List<WalRecord> records = new ArrayList<>(candidates.size());
+            List<WalLocation> misses = new ArrayList<>();
+            List<Integer> missingIndexes = new ArrayList<>();
+            for (UploadCandidate candidate : candidates) {
+                WalLocation location = candidate.location();
+                requireCurrentLocalLocation(candidate.partition(), location);
+                WalRecord cached = confirmedBatches.get(candidate.partition(), location);
+                if (cached == null) {
+                    missingIndexes.add(records.size());
+                    misses.add(location);
+                }
+                records.add(cached);
+            }
+            if (misses.size() < records.size()) wal.validateCachedRead();
+            if (!misses.isEmpty()) {
+                var loaded = wal.readBatch(misses);
+                if (loaded.size() != misses.size()) {
+                    throw new WalCorruptionException("WAL upload batch count does not match selection");
+                }
+                for (int i = 0; i < loaded.size(); i++) {
+                    records.set(missingIndexes.get(i), loaded.get(i));
+                }
+            }
+            requireCurrentUploadLocations(candidates);
+            uploadWalBatches.add(misses.size());
+            uploadBufferHits.add(records.size() - misses.size());
+            return records;
+        }
+    }
+
     public List<WalRecord> readUploadCandidates(List<UploadCandidate> candidates) throws IOException {
         Objects.requireNonNull(candidates, "candidates");
         synchronized (walMaintenanceLock) {
@@ -1017,7 +1097,7 @@ public final class SharedStorageEngine implements AutoCloseable {
         private final long logStartOffset;
         private final long highWatermark;
         private final WalPartitionKey walKey;
-        private boolean first = true;
+        private long seekOffset;
         private boolean exhausted;
         private long previousFirstOffset = -1L;
         private long previousWalOffset = -1L;
@@ -1031,6 +1111,7 @@ public final class SharedStorageEngine implements AutoCloseable {
             this.logStartOffset = logStartOffset;
             this.highWatermark = highWatermark;
             this.walKey = walKey(partition);
+            this.seekOffset = logStartOffset;
             this.exhausted = logStartOffset == highWatermark;
         }
 
@@ -1038,11 +1119,11 @@ public final class SharedStorageEngine implements AutoCloseable {
             while (!exhausted) {
                 Optional<WalLocation> next;
                 synchronized (walMaintenanceLock) {
-                    next = first
-                        ? walIndex.rangeAtOrAfter(walKey, logStartOffset)
+                    next = seekOffset >= 0
+                        ? walIndex.rangeAtOrAfter(walKey, seekOffset)
                         : walIndex.rangeAfter(walKey, previousFirstOffset);
                 }
-                first = false;
+                seekOffset = -1L;
                 if (next.isEmpty()) {
                     exhausted = true;
                     return Optional.empty();
@@ -1066,11 +1147,14 @@ public final class SharedStorageEngine implements AutoCloseable {
                 }
                 previousWalOffset = location.walOffset();
 
-                OffsetRange logicalRange =
-                    new OffsetRange(location.firstOffset(), Math.addExact(location.lastOffset(), 1));
-                if (!remoteIndex.coverage(partition).covers(logicalRange)) {
+                long endOffset = Math.addExact(location.lastOffset(), 1);
+                long coveredEnd = remoteIndex.coverage(partition).contiguousEnd(location.firstOffset());
+                if (coveredEnd < endOffset) {
+                    OffsetRange logicalRange = new OffsetRange(location.firstOffset(), endOffset);
                     return Optional.of(new UploadCandidate(partition, logicalRange, location));
                 }
+                seekOffset = coveredEnd;
+                exhausted = seekOffset >= highWatermark;
             }
             return Optional.empty();
         }
@@ -1149,16 +1233,19 @@ public final class SharedStorageEngine implements AutoCloseable {
         }
         synchronized (checkpointMaintenanceLock) {
             checkpointCommittedRemoteObjects();
-            RemoteObjectIndex checkpointed = new RemoteObjectIndex();
-            checkpointed.restore(remoteCheckpoint.references());
+            var policy = RemoteCoverageWalReclaimPolicy.fromCheckpoint(remoteCheckpoint.snapshot());
+            if (wal instanceof CoordinatedRingWalAdapter ring) {
+                return ring.reclaimWithIndexUpdate(policy, walMaintenanceLock, this::removeReclaimedLocalBatches);
+            }
             synchronized (walMaintenanceLock) {
-                long reclaimed = wal.reclaim(new RemoteCoverageWalReclaimPolicy(checkpointed));
+                long reclaimed = wal.reclaim(policy);
                 if (reclaimed > 0) {
-                    clearLocalCache();
                     long reclaimedBeforeOffset = wal.reclaimedBeforeOffset();
                     if (reclaimedBeforeOffset >= 0) {
-                        walIndex.removeBefore(reclaimedBeforeOffset);
+                        removeReclaimedLocalBatches(reclaimedBeforeOffset);
                     } else {
+                        clearLocalCache();
+                        confirmedBatches.clear();
                         walIndex.clear();
                         wal.replay(walIndex::apply);
                     }
@@ -1166,6 +1253,12 @@ public final class SharedStorageEngine implements AutoCloseable {
                 return reclaimed;
             }
         }
+    }
+
+    private void removeReclaimedLocalBatches(long reclaimedBeforeOffset) {
+        clearLocalCache();
+        walIndex.removeBefore(reclaimedBeforeOffset);
+        confirmedBatches.retireBefore(reclaimedBeforeOffset);
     }
 
     /**
@@ -1200,9 +1293,14 @@ public final class SharedStorageEngine implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        synchronized (walMaintenanceLock) {
-            clearLocalCache();
-            wal.close();
+        // A reclaim can be between validation and acquiring walMaintenanceLock.
+        // Let it finish before closing the WAL under that lock.
+        synchronized (checkpointMaintenanceLock) {
+            synchronized (walMaintenanceLock) {
+                clearLocalCache();
+                confirmedBatches.clear();
+                wal.close();
+            }
         }
     }
 
@@ -1305,11 +1403,17 @@ public final class SharedStorageEngine implements AutoCloseable {
         List<ByteBuffer> batches,
         int sizeInBytes,
         boolean firstBatchIncomplete,
-        boolean reusableSingleBatch
+        boolean reusableSingleBatch,
+        boolean reusableRemoteBatches
     ) {
         public BatchReadResult(long firstBatchOffset, List<ByteBuffer> batches, int sizeInBytes,
                                boolean firstBatchIncomplete) {
-            this(firstBatchOffset, batches, sizeInBytes, firstBatchIncomplete, false);
+            this(firstBatchOffset, batches, sizeInBytes, firstBatchIncomplete, false, false);
+        }
+
+        public BatchReadResult(long firstBatchOffset, List<ByteBuffer> batches, int sizeInBytes,
+                               boolean firstBatchIncomplete, boolean reusableSingleBatch) {
+            this(firstBatchOffset, batches, sizeInBytes, firstBatchIncomplete, reusableSingleBatch, false);
         }
 
         public BatchReadResult {

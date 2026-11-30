@@ -46,6 +46,26 @@ class LocalRemoteObjectCheckpointTest {
     Path tempDir;
 
     @Test
+    void reclaimSnapshotStaysAtItsDurableGenerationAcrossFailureAndRetry() throws Exception {
+        LocalRemoteObjectCheckpoint checkpoint = new LocalRemoteObjectCheckpoint(tempDir);
+        var first = object(100, 100, 110, 444);
+        var second = object(101, 110, 120, 555);
+        checkpoint.add(first);
+        var pinned = checkpoint.snapshot();
+
+        Path temporary = Files.createDirectory(tempDir.resolve(LocalRemoteObjectCheckpoint.FILE_NAME + ".tmp"));
+        assertThrows(IOException.class, () -> checkpoint.add(second));
+        assertTrue(checkpoint.snapshot().find(PARTITION, 110).isEmpty());
+        assertTrue(new LocalRemoteObjectCheckpoint(tempDir).find(PARTITION, 110).isEmpty());
+
+        Files.delete(temporary);
+        checkpoint.add(second);
+        assertEquals(first.objectId(), pinned.find(PARTITION, 109).orElseThrow().objectId());
+        assertTrue(pinned.find(PARTITION, 110).isEmpty());
+        assertEquals(second.objectId(), checkpoint.snapshot().find(PARTITION, 110).orElseThrow().objectId());
+    }
+
+    @Test
     void targetedCheckpointLookupResolvesEachPackedPhysicalObjectOnlyOnce() throws Exception {
         SharedObjectRange first = object(140L, 100L, 110L, 444L).ranges().get(0);
         SharedObjectRange second = new SharedObjectRange(

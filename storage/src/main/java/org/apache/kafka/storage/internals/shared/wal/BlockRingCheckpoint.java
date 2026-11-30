@@ -350,13 +350,26 @@ final class BlockRingCheckpoint {
         return alignment == expectedAlignment && high == expectedHigh && low == expectedLow;
     }
 
+    @FunctionalInterface
+    interface Barrier {
+        void force() throws IOException;
+    }
+
+    boolean canShareBarrier(WalIoBackend.Handle writer) {
+        return layout == Layout.BANKED && io == writer;
+    }
+
     /** Caller confirms every block and any wrap marker are forced in logical order. */
     synchronized State advanceTail(long tail, long lastGroup) throws IOException {
+        return advanceTail(tail, lastGroup, io::force);
+    }
+
+    synchronized State advanceTail(long tail, long lastGroup, Barrier barrier) throws IOException {
         checkOpen();
         if (tail <= current.tail() || lastGroup <= current.lastGroup())
             throw new IOException("Tail checkpoint did not advance");
         long ceiling = layout == Layout.WINDOWED ? current.scanCeiling() : tail;
-        return commit(new State(nextGeneration(), current.head(), tail, current.retiredLastGroup(), lastGroup, ceiling));
+        return commit(new State(nextGeneration(), current.head(), tail, current.retiredLastGroup(), lastGroup, ceiling), barrier);
     }
 
     /** Persist the exclusive scan bound before permitting writes in its extension. */
@@ -388,6 +401,10 @@ final class BlockRingCheckpoint {
     }
 
     private State commit(State candidate) throws IOException {
+        return commit(candidate, io::force);
+    }
+
+    private State commit(State candidate, Barrier barrier) throws IOException {
         if (!valid(candidate)) throw new IOException("Invalid ring checkpoint transition");
         try {
             // All copies describe the same state. Serialize and checksum it
@@ -404,7 +421,7 @@ final class BlockRingCheckpoint {
                 // every slot in the other bank is written and one force succeeds.
                 int first = bankStart(candidate);
                 for (int slot = first; slot < first + BANK_COPIES; slot++) writeSlot(encoded, slot);
-                io.force();
+                barrier.force();
             }
             current = candidate;
             return candidate;

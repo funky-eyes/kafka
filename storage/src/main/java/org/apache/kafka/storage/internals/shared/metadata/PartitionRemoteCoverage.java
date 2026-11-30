@@ -59,14 +59,7 @@ public final class PartitionRemoteCoverage {
 
     public synchronized long contiguousEnd(long startOffset) {
         Map.Entry<Long, Long> floor = ranges.floorEntry(startOffset);
-        if (floor != null && floor.getKey() <= startOffset && floor.getValue() > startOffset) {
-            return floor.getValue();
-        }
-        Map.Entry<Long, Long> exact = ranges.ceilingEntry(startOffset);
-        if (exact != null && exact.getKey() == startOffset) {
-            return exact.getValue();
-        }
-        return startOffset;
+        return floor == null ? startOffset : Math.max(startOffset, floor.getValue());
     }
 
     public synchronized List<OffsetRange> missingRanges(long startOffset, long endOffset) {

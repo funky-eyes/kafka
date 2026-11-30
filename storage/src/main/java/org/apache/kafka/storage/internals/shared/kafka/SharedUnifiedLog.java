@@ -391,12 +391,19 @@ public final class SharedUnifiedLog extends UnifiedLog {
     public FetchDataInfo read(long startOffset, int maxLength, FetchIsolation isolation, boolean minOneMessage)
         throws IOException {
         ExperimentalVisibility visible = experimentalVisibility == null ? null : experimentalVisibility.get();
-        if (visible != null && isolation == FetchIsolation.LOG_END) {
-            // Replica fetch needs the confirmed leader end even when the HW
-            // still waits for that replica; using HW here can deadlock RF2.
-            return readWithMaxOffset(startOffset, maxLength, minOneMessage, visible.confirmed());
+        if (isolation != FetchIsolation.LOG_END) {
+            return super.read(startOffset, maxLength, isolation, minOneMessage);
         }
-        return super.read(startOffset, maxLength, isolation, minOneMessage);
+        // Replica fetch needs the confirmed leader end even when the HW still waits for that replica.
+        FetchDataInfo fetched = visible == null
+            ? super.read(startOffset, maxLength, isolation, minOneMessage)
+            : readWithMaxOffset(startOffset, maxLength, minOneMessage, visible.confirmed());
+        // Broker-internal LOG_END readers also consume records without a network round trip.
+        if (fetched.records instanceof SharedFetchRecords fragmented) {
+            return new FetchDataInfo(fetched.fetchOffsetMetadata, fragmented.materialize(), fetched.firstEntryIncomplete,
+                fetched.abortedTransactions, fetched.delayedRemoteStorageFetch);
+        }
+        return fetched;
     }
 
     @Override

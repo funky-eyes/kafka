@@ -21,16 +21,35 @@ import org.apache.kafka.storage.internals.shared.object.ObjectStore;
 import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.core.exception.RetryableException;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.http.AbortableInputStream;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketLifecycleConfigurationRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketLifecycleConfigurationResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.UploadPartRequest;
+import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -56,6 +75,137 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class S3ObjectStoreTest {
+    @Test
+    void streamsKnownSizePartsAndReopensTheirExactBytes() throws Exception {
+        byte[] first = new byte[S3ObjectStore.MIN_MULTIPART_PART_BYTES];
+        first[0] = 7;
+        first[first.length - 1] = 8;
+        byte[] tail = {9, 10, 11};
+        ByteBuffer direct = ByteBuffer.allocateDirect(4);
+        direct.put((byte) 0).put(tail).flip().position(1);
+        var smallPart = List.of(direct);
+        var fullPart = List.of(ByteBuffer.wrap(first, 0, 2), ByteBuffer.wrap(first, 2, first.length - 2));
+        S3Client client = new S3Client() {
+            @Override
+            public GetBucketLifecycleConfigurationResponse getBucketLifecycleConfiguration(
+                GetBucketLifecycleConfigurationRequest request
+            ) {
+                return GetBucketLifecycleConfigurationResponse.builder().build();
+            }
+
+            @Override
+            public PutObjectResponse putObject(PutObjectRequest request, RequestBody body) {
+                checkUploadBody(tail, request.contentLength(), body);
+                return PutObjectResponse.builder().build();
+            }
+
+            @Override
+            public CreateMultipartUploadResponse createMultipartUpload(CreateMultipartUploadRequest request) {
+                return CreateMultipartUploadResponse.builder().uploadId("upload").build();
+            }
+
+            @Override
+            public UploadPartResponse uploadPart(UploadPartRequest request, RequestBody body) {
+                checkUploadBody(request.partNumber() == 1 ? first : tail, request.contentLength(), body);
+                return UploadPartResponse.builder().eTag("part-" + request.partNumber()).build();
+            }
+
+            @Override
+            public CompleteMultipartUploadResponse completeMultipartUpload(CompleteMultipartUploadRequest request) {
+                assertEquals(List.of("part-1", "part-2"),
+                    request.multipartUpload().parts().stream().map(part -> part.eTag()).toList());
+                return CompleteMultipartUploadResponse.builder().build();
+            }
+
+            @Override
+            public String serviceName() {
+                return "s3";
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        var config = S3ObjectStoreConfig.from(Map.of(S3ObjectStoreConfig.BUCKET_CONFIG, "shared-data"));
+        try (S3ObjectStore store = new S3ObjectStore(config, client, Executors.newSingleThreadExecutor())) {
+            store.put(1L, tail.length, parts(List.of(smallPart))).get(10, TimeUnit.SECONDS);
+            store.put(2L, first.length + tail.length, parts(List.of(fullPart, smallPart))).get(10, TimeUnit.SECONDS);
+        }
+        assertEquals(1, direct.position());
+    }
+
+    private static ObjectStore.PartSource parts(List<List<ByteBuffer>> parts) {
+        Iterator<List<ByteBuffer>> iterator = parts.iterator();
+        return new ObjectStore.PartSource() {
+            @Override
+            public ByteBuffer nextPart() {
+                throw new AssertionError("Expected S3 to consume component buffers");
+            }
+
+            @Override
+            public List<ByteBuffer> nextPartBuffers() {
+                return iterator.hasNext() ? iterator.next() : null;
+            }
+        };
+    }
+
+    private static void checkUploadBody(byte[] expected, long declaredLength, RequestBody body) {
+        assertEquals(expected.length, declaredLength);
+        assertEquals(expected.length, body.optionalContentLength().orElseThrow());
+        try (InputStream partial = body.contentStreamProvider().newStream();
+             InputStream retry = body.contentStreamProvider().newStream()) {
+            assertEquals(expected[0] & 0xff, partial.read());
+            assertArrayEquals(expected, retry.readAllBytes());
+            assertArrayEquals(Arrays.copyOfRange(expected, 1, expected.length), partial.readAllBytes());
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void rangeTransformerReturnsActualOwnedBytesForCorrectAndIncorrectContentLength() throws Exception {
+        for (Long advertised : Arrays.asList(null, 3L, 4L, 6L)) {
+            for (int actual : List.of(2, 4, 7)) {
+                byte[] source = new byte[actual];
+                Arrays.fill(source, (byte) 42);
+                var response = GetObjectResponse.builder().contentLength(advertised).build();
+                try (var input = AbortableInputStream.create(new ByteArrayInputStream(source))) {
+                    ByteBuffer result = S3ObjectStore.readRangeResponse(4, response, input);
+                    source[0] = 0;
+                    assertTrue(result.isReadOnly());
+                    assertEquals(actual, result.remaining());
+                    assertEquals(actual, result.capacity());
+                    while (result.hasRemaining()) assertEquals(42, result.get());
+                }
+            }
+        }
+    }
+
+    @Test
+    void largeAdvertisedRangeDoesNotAllocateFromUnverifiedLength() throws Exception {
+        var response = GetObjectResponse.builder().contentLength((long) Integer.MAX_VALUE).build();
+        try (var input = AbortableInputStream.create(new ByteArrayInputStream(new byte[]{42}))) {
+            ByteBuffer result = S3ObjectStore.readRangeResponse(Integer.MAX_VALUE, response, input);
+            assertEquals(1, result.capacity());
+            assertEquals(42, result.get());
+        }
+    }
+
+    @Test
+    void rangeTransformerPreservesRetryableIoFailure() throws Exception {
+        var failure = new IOException("body interrupted");
+        try (var input = AbortableInputStream.create(new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw failure;
+            }
+        })) {
+            var response = GetObjectResponse.builder().contentLength(4L).build();
+            var error = assertThrows(RetryableException.class, () -> S3ObjectStore.readRangeResponse(4, response, input));
+            assertEquals(failure, error.getCause());
+        }
+    }
+
     @Test
     void closeRaceReturnsFailedFutureInsteadOfThrowingSynchronously() throws Exception {
         S3ObjectStoreConfig config = S3ObjectStoreConfig.from(Map.of(

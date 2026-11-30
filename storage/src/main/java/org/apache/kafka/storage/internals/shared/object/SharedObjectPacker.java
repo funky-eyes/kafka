@@ -41,8 +41,8 @@ import java.util.zip.CRC32C;
  *
  * <p>Planning uses only WAL index metadata, so the exact object size and DataBlock layout are known before metadata
  * PREPARE without loading payload bytes. Serialization then pulls at most one DataBlock from the WAL at a time and
- * emits fixed-size upload parts. With the defaults this bounds transient object-building heap to roughly one 16 MiB
- * upload part plus one 1 MiB DataBlock instead of one object-sized buffer.</p>
+ * emits fixed-size upload parts as slices of the serialized DataBlocks. A store that streams these slices avoids
+ * allocating a contiguous buffer for the part.</p>
  */
 public final class SharedObjectPacker {
     static final int DEFAULT_TARGET_DATA_BLOCK_BYTES = 1024 * 1024;
@@ -250,16 +250,31 @@ public final class SharedObjectPacker {
 
         @Override
         public ByteBuffer nextPart() throws IOException {
+            List<ByteBuffer> buffers = nextPartBuffers();
+            if (buffers == null) {
+                return null;
+            }
+            if (buffers.size() == 1) {
+                return buffers.get(0);
+            }
+            int size = buffers.stream().mapToInt(ByteBuffer::remaining).sum();
+            ByteBuffer joined = ByteBuffer.allocate(size);
+            buffers.forEach(joined::put);
+            return joined.flip().asReadOnlyBuffer();
+        }
+
+        @Override
+        public List<ByteBuffer> nextPartBuffers() throws IOException {
             if (closed) {
                 throw new IOException("Shared object part source is closed");
             }
             if (emittedBytes == plan.objectSize) {
                 return null;
             }
-            long remainingObjectBytes = plan.objectSize - emittedBytes;
-            int partCapacity = (int) Math.min(plan.targetUploadPartBytes, remainingObjectBytes);
-            ByteBuffer part = ByteBuffer.allocate(partCapacity);
-            while (part.hasRemaining()) {
+            int partSize = (int) Math.min(plan.targetUploadPartBytes, plan.objectSize - emittedBytes);
+            int remaining = partSize;
+            List<ByteBuffer> buffers = new ArrayList<>();
+            while (remaining > 0) {
                 if (currentChunk == null || !currentChunk.hasRemaining()) {
                     currentChunk = nextChunk();
                     if (currentChunk == null) {
@@ -267,17 +282,19 @@ public final class SharedObjectPacker {
                             "KSO2 serializer ended early: emitted=" + emittedBytes + ", expected=" + plan.objectSize);
                     }
                 }
-                copy(currentChunk, part);
+                int length = Math.min(remaining, currentChunk.remaining());
+                buffers.add(currentChunk.slice(currentChunk.position(), length).asReadOnlyBuffer());
+                currentChunk.position(currentChunk.position() + length);
+                remaining -= length;
             }
-            part.flip();
-            emittedBytes = Math.addExact(emittedBytes, part.remaining());
+            emittedBytes = Math.addExact(emittedBytes, partSize);
             if (emittedBytes == plan.objectSize) {
                 if (stage != Stage.DONE || currentChunk == null || currentChunk.hasRemaining()) {
                     throw new IOException("KSO2 serializer size accounting completed before the footer ended");
                 }
                 plan.complete(objectChecksum.getValue(), List.copyOf(ranges));
             }
-            return part.asReadOnlyBuffer();
+            return buffers;
         }
 
         private ByteBuffer nextChunk() throws IOException {
@@ -311,10 +328,8 @@ public final class SharedObjectPacker {
         }
 
         private ByteBuffer serializeBlock(DataBlockPlan block) throws IOException {
-            List<WalLocation> locations = block.batches().stream()
-                .map(batch -> batch.candidate().location())
-                .toList();
-            List<WalRecord> records = plan.engine.readLocalLocations(locations);
+            List<WalRecord> records = plan.engine.readUploadBlock(block.batches().stream()
+                .map(BatchPlan::candidate).toList());
             if (records.size() != block.batches().size()) {
                 throw new IOException("WAL DataBlock read returned an unexpected record count");
             }
@@ -424,17 +439,10 @@ public final class SharedObjectPacker {
             objectChecksum.update(bytes.duplicate());
         }
 
-        private static void copy(ByteBuffer source, ByteBuffer target) {
-            int bytes = Math.min(source.remaining(), target.remaining());
-            ByteBuffer slice = source.duplicate();
-            slice.limit(slice.position() + bytes);
-            target.put(slice);
-            source.position(source.position() + bytes);
-        }
-
         @Override
         public void close() {
             closed = true;
+            currentChunk = null;
         }
     }
 
