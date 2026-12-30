@@ -159,6 +159,65 @@ class ParallelBlockWalCorrectnessTest {
     }
 
     @ParameterizedTest
+    @ValueSource(ints = {-1, 0, 1})
+    void admittedGroupsKeepTheirOriginalLengthsAcrossTheAlignmentBoundary(int delta) throws Exception {
+        Path path = dir.resolve("sealed-length-" + delta);
+        // Three records, two commit markers and exactly one block header.
+        int payloadBytes = ALIGNMENT + delta - AlignedWalBlockCodec.HEADER_BYTES - 5 * WalRecordCodec.HEADER_BYTES;
+        try (var backend = backend(false);
+             var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(path, backend, CAPACITY,
+                 2 * ALIGNMENT, TimeUnit.SECONDS.toNanos(30), 2, CAPACITY)) {
+            var input = new ArrayList<>(List.of(record(0, 1), record(1, 2)));
+            var first = wal.submitBatch(input);
+            first.reserved().get(1, TimeUnit.SECONDS);
+            input.clear();
+            input.add(WalRecord.groupCommit(7, 1));
+            var second = wal.submitBatch(List.of(record(2, payloadBytes - 3)));
+            second.reserved().get(1, TimeUnit.SECONDS);
+
+            var firstResults = first.durable().get(10, TimeUnit.SECONDS);
+            var secondResults = second.durable().get(10, TimeUnit.SECONDS);
+            assertEquals(2, firstResults.size());
+            assertEquals(1, secondResults.size());
+            assertEquals(firstResults.get(0).offset() + firstResults.get(0).length(), firstResults.get(1).offset());
+            assertEquals(firstResults.get(1).offset() + firstResults.get(1).length() + WalRecordCodec.HEADER_BYTES,
+                secondResults.get(0).offset());
+            assertEquals(delta > 0 ? 2L * ALIGNMENT : ALIGNMENT, wal.usedBytes());
+            long recordBytes = payloadBytes + 3L * WalRecordCodec.HEADER_BYTES;
+            assertEquals(new WalBlockStats(1, 2, recordBytes, 2), wal.blockStats());
+            assertEquals(recordBytes, wal.durabilityStats().durableBytes());
+        }
+        assertReplayByFileSize(path, false, CAPACITY + CoordinatedRingWalAdapter.BANKED_METADATA_BYTES,
+            List.of(0L, 1L, 2L));
+    }
+
+    @Test
+    void unreservedGroupsStillValidateAllMembersBeforeReservingSpace() throws Exception {
+        long start = CoordinatedRingWalAdapter.BANKED_METADATA_BYTES;
+        try (var backend = backend(false); var io = backend.create(dir.resolve("validate-unreserved"))) {
+            io.preallocate(start + CAPACITY);
+            var checkpoint = BlockRingCheckpoint.initialize(io, ALIGNMENT, CAPACITY, 7, 8);
+            var allocator = new BlockRingAllocator(CAPACITY, ALIGNMENT);
+            var writer = new ParallelRingBlockWriter(io, allocator, start, CAPACITY, ALIGNMENT, 7, 8, 2, 8);
+            try (var coordinator = new RingBlockCommitCoordinator(allocator, checkpoint, writer, io, start,
+                new BlockRingRecovery.Scan(List.of(), -1), ALIGNMENT, ALIGNMENT, 7, 8)) {
+                var valid = List.of(record(0, 1));
+                assertThrows(IllegalArgumentException.class, () -> coordinator.appendGroups(List.of()));
+                assertThrows(IllegalArgumentException.class, () -> coordinator.appendGroups(List.of(valid, List.of())));
+                assertThrows(IllegalArgumentException.class, () ->
+                    coordinator.appendGroups(List.of(valid, List.of(record(1, 2), WalRecord.groupCommit(7, 1)))));
+                assertThrows(IllegalArgumentException.class, () ->
+                    coordinator.appendGroups(List.of(valid, List.of(record(1, ALIGNMENT)))));
+                assertEquals(0, allocator.usedBytes());
+                var results = coordinator.appendGroups(List.of(valid)).get(10, TimeUnit.SECONDS);
+                assertEquals(1, results.size());
+                assertEquals(1, results.get(0).size());
+                assertEquals(WalRecordCodec.encodedLength(valid.get(0)), coordinator.durabilityStats().durableBytes());
+            }
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void bankedOpenGrowthReplaysOnlyTheSealedExtent(boolean aio) throws Exception {
         Path path = dir.resolve("banked-growth-" + aio);

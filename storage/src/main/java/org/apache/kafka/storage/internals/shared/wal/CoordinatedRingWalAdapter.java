@@ -63,6 +63,26 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
         }
     }
 
+    /** Only the assembler can snapshot a sealed reservation and its already validated requests. */
+    static final class SealedBlock {
+        final ParallelRingBlockWriter.OpenSubmission reservation;
+        final int encodedBytes;
+        final List<List<WalRecord>> groups;
+
+        private SealedBlock(OpenBlock block) {
+            reservation = block.reservation;
+            encodedBytes = block.bytes;
+            // prepareRequest froze each inner list before computing its contribution to block.bytes.
+            if (block.requests.size() == 1) {
+                groups = List.of(block.requests.get(0).records());
+            } else {
+                List<List<WalRecord>> snapshot = new ArrayList<>(block.requests.size());
+                for (Request request : block.requests) snapshot.add(request.records());
+                groups = Collections.unmodifiableList(snapshot);
+            }
+        }
+    }
+
     private final Object lock = new Object();
     private final WalIoBackend.Handle handle;
     private final WalIoBackend backend;
@@ -414,9 +434,7 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
                 if (block == null) return;
                 pipelineMetrics.record(WalPipelineMetrics.Stage.OPEN_TO_SEAL, block.sealedNanos - block.openedNanos);
                 pipelineMetrics.record(WalPipelineMetrics.Stage.SEALED_WAIT, System.nanoTime() - block.sealedNanos);
-                List<List<WalRecord>> groups = new ArrayList<>(block.requests.size());
-                for (Request request : block.requests) groups.add(request.records());
-                var completion = coordinator.submitOpen(block.reservation, groups);
+                var completion = coordinator.submitOpen(new SealedBlock(block));
                 completion.whenComplete((results, error) -> complete(block, results, error));
             }
         } catch (Throwable t) {

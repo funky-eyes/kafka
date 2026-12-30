@@ -259,42 +259,44 @@ public final class SharedStorageEngine implements AutoCloseable {
             return new OwnedBatchSubmission(CompletableFuture.failedFuture(error), CompletableFuture.failedFuture(error));
         }
 
-        List<WalRecord> records = new ArrayList<>(batches.size());
         boolean cacheEnabled = localCacheLimit > CACHE_ENTRY_OVERHEAD || confirmedBatches.enabled();
-        boolean singleExact = cacheEnabled && batches.size() == 1 && batches.get(0).exactHeapStorage;
-        boolean[] exactHeapStorage = cacheEnabled && batches.size() > 1 ? new boolean[batches.size()] : null;
-        long priorLastOffset = -1L;
-        for (OwnedDataBatch batch : batches) {
-            Objects.requireNonNull(batch, "batch");
-            // Kafka record batches must be disjoint and ordered within
-            // one WAL group. Reject malformed input before any WAL admission.
-            if (batch.firstOffset() <= priorLastOffset) {
-                IllegalArgumentException error = new IllegalArgumentException("Kafka batch group offsets overlap or move backwards");
-                return new OwnedBatchSubmission(CompletableFuture.failedFuture(error), CompletableFuture.failedFuture(error));
+        // Freeze the group before admission. Never capture the caller's list in the completion callback.
+        List<WalRecord> immutableRecords;
+        boolean singleExact;
+        boolean[] exactHeapStorage;
+        if (batches.size() == 1) {
+            OwnedDataBatch batch = Objects.requireNonNull(batches.get(0), "batch");
+            immutableRecords = List.of(batch.toWalRecord(partition));
+            singleExact = cacheEnabled && batch.exactHeapStorage;
+            exactHeapStorage = null;
+        } else {
+            List<WalRecord> records = new ArrayList<>(batches.size());
+            singleExact = false;
+            exactHeapStorage = cacheEnabled ? new boolean[batches.size()] : null;
+            long priorLastOffset = -1L;
+            for (OwnedDataBatch batch : batches) {
+                Objects.requireNonNull(batch, "batch");
+                if (batch.firstOffset() <= priorLastOffset) {
+                    IllegalArgumentException error = new IllegalArgumentException(
+                        "Kafka batch group offsets overlap or move backwards");
+                    return new OwnedBatchSubmission(
+                        CompletableFuture.failedFuture(error), CompletableFuture.failedFuture(error));
+                }
+                priorLastOffset = batch.lastOffset();
+                if (cacheEnabled) exactHeapStorage[records.size()] = batch.exactHeapStorage;
+                records.add(batch.toWalRecord(partition));
             }
-            priorLastOffset = batch.lastOffset();
-            records.add(WalRecord.dataOwned(
-                partition.topicIdHigh(),
-                partition.topicIdLow(),
-                partition.partition(),
-                batch.leaderEpoch(),
-                batch.firstOffset(),
-                batch.lastOffset(),
-                batch.bytes
-            ));
-            setExactStorage(exactHeapStorage, records.size() - 1, batch.exactHeapStorage);
+            immutableRecords = List.copyOf(records);
         }
 
-        // Transfer an immutable group definition to the asynchronous WAL.
-        // The backend cannot change the members while the future is pending.
-        List<WalRecord> immutableRecords = List.copyOf(records);
         long cacheGeneration = localCacheGeneration.get();
         long bufferGeneration = confirmedBatches.generation();
         // Capture on the appending thread. Completion may execute on a different thread
         // and a partition can change roles while its write is pending.
         boolean follower = confirmedBatches.enabled() && WalAppendContext.isFollower();
         CompletableFuture<Void> reserved = new CompletableFuture<>();
-        CompletableFuture<List<WalLocation>> durable = walIndex.trackDurableWrite(walKey(partition), () -> {
+        WalPartitionKey key = walKey(partition);
+        CompletableFuture<List<WalLocation>> durable = walIndex.trackDurableWrite(key, () -> {
             SharedWal.AppendSubmission submission;
             if (wal.supportsEarlyReservation()) {
                 submission = wal.submitBatch(immutableRecords);
@@ -319,7 +321,7 @@ public final class SharedStorageEngine implements AutoCloseable {
                         WalLocation location = published.get(i);
                         boolean exact = exactHeapStorage == null ? singleExact : exactHeapStorage[i];
                         if (follower && (!exact || !confirmedBatches.canKeepFollower(location))) continue;
-                        if (walIndex.find(walKey(partition), location.firstOffset()).filter(location::equals).isPresent()) {
+                        if (walIndex.matchesExact(key, location)) {
                             cacheConfirmedBatch(partition, location, immutableRecords.get(i),
                                 exact, cacheGeneration, bufferGeneration, follower);
                         }
@@ -340,10 +342,6 @@ public final class SharedStorageEngine implements AutoCloseable {
         // Never let declined follower writes displace the secondary demand-read cache.
         if (follower) return;
         cacheLocalBatch(partition, location, record, cacheGeneration, exact);
-    }
-
-    private static void setExactStorage(boolean[] storage, int index, boolean exact) {
-        if (storage != null) storage[index] = exact;
     }
 
     private static WalLocation validatedLocation(WalRecord record, WalAppendResult result) {
@@ -407,14 +405,15 @@ public final class SharedStorageEngine implements AutoCloseable {
 
     public Optional<WalRecord> readLocal(SharedPartitionId partition, long offset) throws IOException {
         synchronized (walMaintenanceLock) {
-            Optional<WalLocation> location = walIndex.find(walKey(partition), offset);
+            WalPartitionKey key = walKey(partition);
+            Optional<WalLocation> location = walIndex.find(key, offset);
             if (location.isEmpty()) {
                 return Optional.empty();
             }
-            WalRecord record = readCachedBatches(List.of(partition), List.of(location.get())).get(0);
+            WalRecord record = readCachedBatches(List.of(partition), List.of(location.get()), key).get(0);
             // A concurrently durable TRUNCATE or replacement may update
             // the partition index while the backend reads WAL bytes.
-            requireCurrentLocalLocation(partition, location.get());
+            requireCurrentLocalLocation(key, location.get());
             return Optional.of(record);
         }
     }
@@ -479,17 +478,18 @@ public final class SharedStorageEngine implements AutoCloseable {
         boolean minOneBatch
     ) throws IOException {
         validateLocalRead(partition, startOffset, maxBytes);
+        WalPartitionKey key = walKey(partition);
         StoredReadSelection selected;
         List<ByteBuffer> confirmed;
         synchronized (walMaintenanceLock) {
-            selected = selectStoredBatches(partition, startOffset, maxBytes, minOneBatch);
-            confirmed = readConfirmedTail(partition, startOffset, selected.batches());
+            selected = selectStoredBatches(partition, key, startOffset, maxBytes, minOneBatch);
+            confirmed = readConfirmedTail(partition, key, startOffset, selected.batches());
         }
         if (selected.batches().isEmpty())
             return new BatchReadResult(selected.firstOffset(), List.of(), 0, selected.firstBatchIncomplete());
         if (confirmed != null)
             return new BatchReadResult(selected.firstOffset(), confirmed, selected.bytes(), false, confirmed.size() == 1);
-        LocalBatchRead local = readSelectedLocalBatches(partition, selected.batches());
+        LocalBatchRead local = readSelectedLocalBatches(partition, key, selected.batches());
         List<ByteBuffer> payloads = local.payloads();
         boolean reusableRemoteBatches = resolveRemoteBatches(partition, selected.batches(), payloads, selected.bytes());
         return new BatchReadResult(selected.firstOffset(), List.copyOf(payloads), selected.bytes(), false,
@@ -503,13 +503,13 @@ public final class SharedStorageEngine implements AutoCloseable {
                                        boolean firstBatchIncomplete) { }
 
     /** Caller holds walMaintenanceLock through selection and the optional all-confirmed read. */
-    private StoredReadSelection selectStoredBatches(SharedPartitionId partition, long startOffset,
-                                                     int maxBytes, boolean minOneBatch) {
+    private StoredReadSelection selectStoredBatches(SharedPartitionId partition, WalPartitionKey key,
+                                                     long startOffset, int maxBytes, boolean minOneBatch) {
         if (startOffset == Long.MAX_VALUE) return new StoredReadSelection(startOffset, List.of(), 0, false);
         List<SelectedBatch> selected = new ArrayList<>();
         int selectedBytes = 0;
         long firstBatchOffset = startOffset;
-        var cursor = new StoredBatchCursor(partition, startOffset);
+        var cursor = new StoredBatchCursor(partition, key, startOffset);
         SelectedBatch metadata;
         while ((metadata = cursor.next()) != null) {
             if (metadata.lastOffset() < startOffset) continue;
@@ -533,8 +533,8 @@ public final class SharedStorageEngine implements AutoCloseable {
      * backend fence. Any gap, remote range or miss leaves the complete selection to the
      * ordinary mixed reader. Never read from disk or count partial hits on this path.
      */
-    private List<ByteBuffer> readConfirmedTail(SharedPartitionId partition, long startOffset,
-                                                List<SelectedBatch> selected) throws IOException {
+    private List<ByteBuffer> readConfirmedTail(SharedPartitionId partition, WalPartitionKey key,
+                                                long startOffset, List<SelectedBatch> selected) throws IOException {
         if (!confirmedBatches.enabled() || selected.isEmpty() || selected.get(0).firstOffset() > startOffset)
             return null;
         List<ByteBuffer> payloads = null;
@@ -549,7 +549,7 @@ public final class SharedStorageEngine implements AutoCloseable {
             next = batch.lastOffset() + 1;
         }
         wal.validateCachedRead();
-        for (SelectedBatch batch : selected) requireCurrentLocalLocation(partition, batch.local());
+        for (SelectedBatch batch : selected) requireCurrentLocalLocation(key, batch.local());
         localCacheHits.add(selected.size());
         return payloads;
     }
@@ -562,9 +562,9 @@ public final class SharedStorageEngine implements AutoCloseable {
         private WalLocation local;
         private RemoteObjectIndex.RangeReference remote;
 
-        StoredBatchCursor(SharedPartitionId partition, long offset) {
+        StoredBatchCursor(SharedPartitionId partition, WalPartitionKey key, long offset) {
             this.startOffset = offset;
-            this.localRanges = walIndex.rangesFrom(walKey(partition), offset);
+            this.localRanges = walIndex.rangesFrom(key, offset);
             this.remoteRanges = remoteIndex.rangesFrom(partition, offset);
             this.local = nextLocal();
             this.remote = nextRemote();
@@ -608,8 +608,8 @@ public final class SharedStorageEngine implements AutoCloseable {
 
     private record LocalBatchRead(List<ByteBuffer> payloads, boolean reusableSingleBatch) { }
 
-    private LocalBatchRead readSelectedLocalBatches(SharedPartitionId partition, List<SelectedBatch> selected)
-        throws IOException {
+    private LocalBatchRead readSelectedLocalBatches(SharedPartitionId partition, WalPartitionKey key,
+                                                     List<SelectedBatch> selected) throws IOException {
         List<ByteBuffer> payloads = new ArrayList<>(java.util.Collections.nCopies(selected.size(), null));
         List<WalLocation> locations = new ArrayList<>();
         List<Integer> localIndexes = new ArrayList<>();
@@ -618,7 +618,8 @@ public final class SharedStorageEngine implements AutoCloseable {
             for (int i = 0; i < selected.size(); i++) {
                 SelectedBatch metadata = selected.get(i);
                 if (metadata.local() == null) continue;
-                Optional<WalLocation> location = walIndex.find(walKey(partition), metadata.firstOffset());
+                // Distinguish a missing local batch from a replacement spanning the selected offset.
+                Optional<WalLocation> location = walIndex.find(key, metadata.firstOffset());
                 if (location.isPresent()) {
                     WalLocation current = location.get();
                     if (!current.equals(metadata.local())) {
@@ -629,10 +630,11 @@ public final class SharedStorageEngine implements AutoCloseable {
                 }
             }
             if (!locations.isEmpty()) {
-                List<WalRecord> records = readCachedBatches(java.util.Collections.nCopies(locations.size(), partition), locations);
+                List<WalRecord> records = readCachedBatches(
+                    java.util.Collections.nCopies(locations.size(), partition), locations, key);
                 requireLocalBatchIdentity(partition, locations, records);
                 for (int i = 0; i < locations.size(); i++) {
-                    requireCurrentLocalLocation(partition, locations.get(i));
+                    requireCurrentLocalLocation(key, locations.get(i));
                     payloads.set(localIndexes.get(i), records.get(i).payload().asReadOnlyBuffer());
                 }
                 if (selected.size() == 1 && locations.size() == 1) {
@@ -743,15 +745,16 @@ public final class SharedStorageEngine implements AutoCloseable {
     ) throws IOException {
         validateLocalRead(partition, startOffset, maxBytes);
         synchronized (walMaintenanceLock) {
-            ReadSelection selection = selectLocalBatches(partition, startOffset, maxBytes, minOneBatch);
+            WalPartitionKey key = walKey(partition);
+            ReadSelection selection = selectLocalBatches(key, startOffset, maxBytes, minOneBatch);
             if (selection.locations().isEmpty()) {
                 return new LocalReadResult(selection.firstBatchOffset(), List.of(), 0, selection.firstBatchIncomplete());
             }
             List<WalRecord> records = readCachedBatches(
-                java.util.Collections.nCopies(selection.locations().size(), partition), selection.locations());
+                java.util.Collections.nCopies(selection.locations().size(), partition), selection.locations(), key);
             requireLocalBatchIdentity(partition, selection.locations(), records);
             for (WalLocation location : selection.locations()) {
-                requireCurrentLocalLocation(partition, location);
+                requireCurrentLocalLocation(key, location);
             }
             return new LocalReadResult(
                 selection.firstBatchOffset(),
@@ -763,8 +766,8 @@ public final class SharedStorageEngine implements AutoCloseable {
     }
 
     /** Caller holds walMaintenanceLock. Backend reads remain batched for cache misses. */
-    private List<WalRecord> readCachedBatches(List<SharedPartitionId> partitions, List<WalLocation> locations)
-        throws IOException {
+    private List<WalRecord> readCachedBatches(List<SharedPartitionId> partitions, List<WalLocation> locations,
+                                               WalPartitionKey initialKey) throws IOException {
         List<WalRecord> records = new ArrayList<>(java.util.Collections.nCopies(locations.size(), null));
         List<WalLocation> misses = new ArrayList<>();
         List<Integer> missingIndexes = new ArrayList<>();
@@ -791,13 +794,15 @@ public final class SharedStorageEngine implements AutoCloseable {
             if (loaded.size() != misses.size()) {
                 throw new WalCorruptionException("Local WAL batch read count does not match selection");
             }
+            WalPartitionKey key = initialKey;
             for (int i = 0; i < loaded.size(); i++) {
                 int index = missingIndexes.get(i);
                 SharedPartitionId partition = partitions.get(index);
                 WalLocation location = locations.get(index);
                 WalRecord record = loaded.get(i);
                 requireLocalDataIdentity(partition, location, record);
-                requireCurrentLocalLocation(partition, location);
+                key = reuseWalKey(key, partition);
+                requireCurrentLocalLocation(key, location);
                 records.set(index, record);
                 cacheLocalBatch(partition, location, record, localCacheGeneration.get(), wal.ownsExactReadPayloads());
             }
@@ -886,10 +891,9 @@ public final class SharedStorageEngine implements AutoCloseable {
      * This is a post-read consistency check, not a global lock preventing
      * subsequent Kafka leader changes or future truncations.
      */
-    private void requireCurrentLocalLocation(SharedPartitionId partition, WalLocation selected)
+    private void requireCurrentLocalLocation(WalPartitionKey key, WalLocation selected)
         throws WalCorruptionException {
-        Optional<WalLocation> current = walIndex.find(walKey(partition), selected.firstOffset());
-        if (current.isEmpty() || !current.get().equals(selected)) {
+        if (!walIndex.matchesExact(key, selected)) {
             throw new WalCorruptionException("Local WAL read selection is no longer indexed as current");
         }
     }
@@ -918,7 +922,7 @@ public final class SharedStorageEngine implements AutoCloseable {
     }
 
     private ReadSelection selectLocalBatches(
-        SharedPartitionId partition,
+        WalPartitionKey key,
         long startOffset,
         int maxBytes,
         boolean minOneBatch
@@ -926,7 +930,7 @@ public final class SharedStorageEngine implements AutoCloseable {
         List<WalLocation> selected = new ArrayList<>();
         int selectedBytes = 0;
         long firstBatchOffset = startOffset;
-        for (WalLocation location : walIndex.ranges(walKey(partition))) {
+        for (WalLocation location : walIndex.ranges(key)) {
             if (location.lastOffset() < startOffset) {
                 continue;
             }
@@ -980,9 +984,11 @@ public final class SharedStorageEngine implements AutoCloseable {
             List<WalRecord> records = new ArrayList<>(candidates.size());
             List<WalLocation> misses = new ArrayList<>();
             List<Integer> missingIndexes = new ArrayList<>();
+            WalPartitionKey key = null;
             for (UploadCandidate candidate : candidates) {
                 WalLocation location = candidate.location();
-                requireCurrentLocalLocation(candidate.partition(), location);
+                key = reuseWalKey(key, candidate.partition());
+                requireCurrentLocalLocation(key, location);
                 WalRecord cached = confirmedBatches.get(candidate.partition(), location);
                 if (cached == null) {
                     missingIndexes.add(records.size());
@@ -1026,7 +1032,7 @@ public final class SharedStorageEngine implements AutoCloseable {
             // that was truncated, replaced or reclaimed after selection.
             requireCurrentUploadLocations(candidates);
             List<SharedPartitionId> partitions = candidates.stream().map(UploadCandidate::partition).toList();
-            List<WalRecord> records = readCachedBatches(partitions, locations);
+            List<WalRecord> records = readCachedBatches(partitions, locations, null);
             if (records.size() != candidates.size()) {
                 throw new WalCorruptionException("WAL upload candidate read count does not match selection");
             }
@@ -1041,10 +1047,13 @@ public final class SharedStorageEngine implements AutoCloseable {
     }
 
     private void requireCurrentUploadLocations(List<UploadCandidate> candidates) throws WalCorruptionException {
+        WalPartitionKey key = null;
         for (UploadCandidate candidate : candidates) {
-            Optional<WalLocation> current =
-                walIndex.find(walKey(candidate.partition()), candidate.offsets().startOffset());
-            if (current.isEmpty() || !current.get().equals(candidate.location())) {
+            key = reuseWalKey(key, candidate.partition());
+            WalLocation location = candidate.location();
+            if (!walIndex.matchesExact(key, location)
+                || candidate.offsets().startOffset() != location.firstOffset()
+                || candidate.offsets().endOffset() - 1L != location.lastOffset()) {
                 throw new WalCorruptionException("WAL upload candidate is no longer indexed as current");
             }
         }
@@ -1134,12 +1143,10 @@ public final class SharedStorageEngine implements AutoCloseable {
         }
 
         synchronized (walMaintenanceLock) {
-            Optional<WalLocation> current =
-                walIndex.find(walKey(candidate.partition()), candidate.offsets().startOffset());
-            if (current.isEmpty() || !current.get().equals(candidate.location())) {
+            WalLocation location = candidate.location();
+            if (!walIndex.matchesExact(walKey(candidate.partition()), location)) {
                 return false;
             }
-            WalLocation location = current.get();
             if (location.lastOffset() < logStartOffset || location.lastOffset() >= highWatermark) {
                 return false;
             }
@@ -1400,6 +1407,15 @@ public final class SharedStorageEngine implements AutoCloseable {
         }
     }
 
+    // Upload blocks may span partitions. Reuse only the key, never an index view across a read.
+    private static WalPartitionKey reuseWalKey(WalPartitionKey previous, SharedPartitionId partition) {
+        if (previous != null && previous.partition() == partition.partition()
+            && previous.topicIdHigh() == partition.topicIdHigh() && previous.topicIdLow() == partition.topicIdLow()) {
+            return previous;
+        }
+        return walKey(partition);
+    }
+
     private static WalPartitionKey walKey(SharedPartitionId partition) {
         return new WalPartitionKey(partition.topicIdHigh(), partition.topicIdLow(), partition.partition());
     }
@@ -1426,6 +1442,11 @@ public final class SharedStorageEngine implements AutoCloseable {
             this.exactHeapStorage = bytes.hasArray() && bytes.arrayOffset() == 0 && bytes.position() == 0 &&
                 bytes.limit() == bytes.capacity() && bytes.array().length == bytes.capacity();
             this.bytes = bytes.asReadOnlyBuffer();
+        }
+
+        private WalRecord toWalRecord(SharedPartitionId partition) {
+            return WalRecord.dataOwned(partition.topicIdHigh(), partition.topicIdLow(), partition.partition(),
+                leaderEpoch, firstOffset, lastOffset, bytes);
         }
 
         public int leaderEpoch() {

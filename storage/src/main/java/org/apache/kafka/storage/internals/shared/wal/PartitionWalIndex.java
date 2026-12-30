@@ -213,6 +213,15 @@ public final class PartitionWalIndex {
         }
     }
 
+    /**
+     * Revalidate a previously selected batch, including its WAL address, length, epoch and range.
+     * Callers starting at an arbitrary Kafka offset still need {@link #find}.
+     */
+    public boolean matchesExact(WalPartitionKey key, WalLocation expected) {
+        var indexed = locations.get(key);
+        return indexed != null && expected != null && expected.equals(indexed.get(expected.firstOffset()));
+    }
+
     public Optional<WalLocation> find(WalPartitionKey key, long offset) {
         ConcurrentNavigableMap<Long, WalLocation> partitionLocations = locations.get(key);
         if (partitionLocations == null) {

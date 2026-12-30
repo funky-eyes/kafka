@@ -24,6 +24,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AlignedWalBlockCodecTest {
@@ -48,11 +49,24 @@ class AlignedWalBlockCodecTest {
             assertTrue(actual.bytes().isDirect());
             assertTrue(actual.bytes().isReadOnly());
             assertEquals(0, actual.bytes().alignmentOffset(0, ALIGNMENT));
+            assertEquals(overhead + size, expected.encodedBytes());
+            assertEquals(expected.encodedBytes(), actual.encodedBytes());
             assertEquals(expected.bytes(), actual.bytes());
             assertEquals(expected.groups(), actual.groups());
             var decoded = AlignedWalBlockCodec.decode(actual.bytes(), ALIGNMENT, 3, 4, ALIGNMENT);
             assertEquals(record.payload(), decoded.groups().get(0).records().get(0).record().payload());
         }
+    }
+
+    @Test
+    void paddingCannotHideAOneByteAdmissionMismatch() {
+        var groups = List.of(new AlignedWalBlockCodec.Group(1, List.of(WalRecord.truncate(1, 2, 0, 1, 0))));
+        var block = AlignedWalBlockCodec.encodeWithLocations(0, 3, 4, ALIGNMENT, groups);
+        int size = AlignedWalBlockCodec.HEADER_BYTES + 2 * WalRecordCodec.HEADER_BYTES;
+        assertEquals(ALIGNMENT, block.bytes().remaining());
+        block.verifyEncodedBytes(size);
+        assertThrows(IllegalStateException.class, () -> block.verifyEncodedBytes(size - 1));
+        assertThrows(IllegalStateException.class, () -> block.verifyEncodedBytes(size + 1));
     }
 
     @Test

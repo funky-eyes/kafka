@@ -31,6 +31,32 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PartitionWalIndexTest {
     @Test
+    void exactMatchRequiresTheFullCurrentAddressEvenAfterRewritingTheSameOffsets() {
+        PartitionWalIndex index = new PartitionWalIndex();
+        WalRecord record = WalRecord.data(1L, 2L, 0, 3, 10, 19, new byte[] {1});
+        WalPartitionKey key = WalPartitionKey.of(record);
+        int length = WalRecordCodec.encodedLength(record);
+        index.apply(record, new WalAppendResult(100L, length));
+
+        WalLocation original = index.find(key, 15).orElseThrow();
+        assertTrue(index.matchesExact(key, new WalLocation(100L, length, 3, 10, 19)));
+        assertFalse(index.matchesExact(new WalPartitionKey(1L, 2L, 1), original));
+        assertFalse(index.matchesExact(key, new WalLocation(100L, length + 1, 3, 10, 19)));
+        assertFalse(index.matchesExact(key, new WalLocation(100L, length, 4, 10, 19)));
+        assertFalse(index.matchesExact(key, new WalLocation(100L, length, 3, 11, 19)));
+        assertFalse(index.matchesExact(key, new WalLocation(100L, length, 3, 10, 18)));
+
+        index.truncate(key, 10);
+        assertFalse(index.matchesExact(key, original));
+        index.apply(record, new WalAppendResult(200L, length));
+        assertFalse(index.matchesExact(key, original));
+        WalLocation replacement = index.find(key, 19).orElseThrow();
+        assertTrue(index.matchesExact(key, replacement));
+        index.removeBefore(300L);
+        assertFalse(index.matchesExact(key, replacement));
+    }
+
+    @Test
     void rangeIteratorStartsAtContainingOrNextBatch() {
         PartitionWalIndex index = new PartitionWalIndex();
         WalPartitionKey key = new WalPartitionKey(1L, 2L, 3);

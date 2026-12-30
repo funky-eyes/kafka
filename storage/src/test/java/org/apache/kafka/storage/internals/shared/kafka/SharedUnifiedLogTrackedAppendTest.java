@@ -51,6 +51,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -549,6 +550,62 @@ class SharedUnifiedLogTrackedAppendTest {
                 executor.shutdownNow();
                 stats.close();
             }
+        }
+    }
+
+    @Test
+    void roleChangeDrainsAnAdmittedLeaderAppendBeforeInstallingANewTracker() throws Exception {
+        var backend = new TrackedWalTestBackend(false, 0);
+        Uuid topicId = Uuid.randomUuid();
+        var partition = new SharedPartitionId(topicId.getMostSignificantBits(), topicId.getLeastSignificantBits(), 0);
+        MockTime time = new MockTime();
+        BrokerTopicStats stats = new BrokerTopicStats(false);
+        var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(tempDir.resolve("role-wal"), backend,
+            65536L, 4096, 0L, 8, 8192L);
+        try (SharedStorageEngine engine = new SharedStorageEngine(wal)) {
+            var context = new UnifiedLogCreationContext(tempDir.resolve("role-0").toFile(),
+                new LogConfig(new Properties()), 0L, 0L, time.scheduler, stats, time, 3600000,
+                new ProducerStateManagerConfig(3600000, false), 600000, new LogDirFailureChannel(10), true,
+                Optional.of(topicId), new ConcurrentHashMap<>(), false, LogOffsetsListener.NO_OP_OFFSETS_LISTENER);
+            SharedUnifiedLog log = (SharedUnifiedLog) new SharedUnifiedLogFactory(engine).create(context);
+            log.enableExperimentalAsyncAppend(partition, 8, 8192L);
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                backend.arm();
+                var first = log.submitAsLeader(MemoryRecords.withRecords(0L, Compression.NONE, 3,
+                    new SimpleRecord(1L, new byte[24])), 3, AppendOrigin.CLIENT, RequestLocal.noCaching(),
+                    VerificationGuard.SENTINEL, (short) 0);
+                assertEquals(0L, first.admitted().get(10, TimeUnit.SECONDS).firstOffset());
+                assertTrue(backend.forceEntered.await(10, TimeUnit.SECONDS));
+                assertEquals(1L, log.experimentalReservedEndOffset());
+                assertEquals(0L, log.logEndOffset());
+
+                var started = new CountDownLatch(1);
+                var transition = executor.submit(() -> {
+                    started.countDown();
+                    log.prepareForRoleChange();
+                });
+                assertTrue(started.await(10, TimeUnit.SECONDS));
+                assertThrows(java.util.concurrent.TimeoutException.class, () -> transition.get(200, TimeUnit.MILLISECONDS));
+                assertFalse(first.confirmed().isDone());
+                backend.forceRelease.countDown();
+                transition.get(10, TimeUnit.SECONDS);
+                first.confirmed().get(10, TimeUnit.SECONDS);
+                assertEquals(1L, log.logEndOffset());
+
+                var next = log.submitAsLeader(MemoryRecords.withRecords(0L, Compression.NONE, 4,
+                    new SimpleRecord(2L, new byte[24])), 4, AppendOrigin.CLIENT, RequestLocal.noCaching(),
+                    VerificationGuard.SENTINEL, (short) 0);
+                assertEquals(1L, next.confirmed().get(10, TimeUnit.SECONDS).firstOffset());
+                assertEquals(2L, log.logEndOffset());
+            } finally {
+                backend.forceRelease.countDown();
+                executor.shutdownNow();
+                executor.awaitTermination(10, TimeUnit.SECONDS);
+                log.close();
+            }
+        } finally {
+            stats.close();
         }
     }
 

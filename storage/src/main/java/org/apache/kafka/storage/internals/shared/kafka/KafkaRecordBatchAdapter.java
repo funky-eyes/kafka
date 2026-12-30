@@ -37,27 +37,32 @@ public final class KafkaRecordBatchAdapter {
     }
 
     public static List<SerializedBatch> serializeBatches(MemoryRecords records) {
+        var batches = records.batches().iterator();
+        if (!batches.hasNext()) return List.of();
+        SerializedBatch first = serializeBatch(batches.next());
+        if (!batches.hasNext()) return List.of(first);
+
         List<SerializedBatch> result = new ArrayList<>();
-        for (MutableRecordBatch batch : records.batches()) {
-            ByteBuffer buffer = ByteBuffer.allocate(batch.sizeInBytes());
-            ByteBufferOutputStream output = new ByteBufferOutputStream(buffer);
-            batch.writeTo(output);
-            ByteBuffer serialized = output.buffer();
-            serialized.flip();
-            if (serialized.remaining() != batch.sizeInBytes()) {
-                throw new IllegalStateException(
-                    "Serialized Kafka batch size mismatch: expected=" + batch.sizeInBytes() +
-                        ", actual=" + serialized.remaining());
-            }
-            result.add(new SerializedBatch(
-                batch.baseOffset(),
-                batch.lastOffset(),
-                batch.partitionLeaderEpoch(),
-                batch.maxTimestamp(),
-                serialized
-            ));
-        }
+        result.add(first);
+        do {
+            result.add(serializeBatch(batches.next()));
+        } while (batches.hasNext());
         return List.copyOf(result);
+    }
+
+    private static SerializedBatch serializeBatch(MutableRecordBatch batch) {
+        // The request buffer may be reused immediately after admission, before the WAL write.
+        int size = batch.sizeInBytes();
+        ByteBufferOutputStream output = new ByteBufferOutputStream(ByteBuffer.allocate(size));
+        batch.writeTo(output);
+        ByteBuffer serialized = output.buffer();
+        serialized.flip();
+        if (serialized.remaining() != size) {
+            throw new IllegalStateException(
+                "Serialized Kafka batch size mismatch: expected=" + size + ", actual=" + serialized.remaining());
+        }
+        return new SerializedBatch(batch.baseOffset(), batch.lastOffset(), batch.partitionLeaderEpoch(),
+            batch.maxTimestamp(), serialized);
     }
 
     /**
@@ -66,6 +71,8 @@ public final class KafkaRecordBatchAdapter {
      */
     public static List<SharedStorageEngine.OwnedDataBatch> toOwnedDataBatches(MemoryRecords records) {
         List<SerializedBatch> serialized = serializeBatches(records);
+        if (serialized.isEmpty()) return List.of();
+        if (serialized.size() == 1) return List.of(serialized.get(0).toOwnedDataBatch());
         List<SharedStorageEngine.OwnedDataBatch> result = new ArrayList<>(serialized.size());
         for (SerializedBatch batch : serialized) {
             result.add(batch.toOwnedDataBatch());
@@ -110,12 +117,17 @@ public final class KafkaRecordBatchAdapter {
             return maxTimestamp;
         }
 
+        int sizeInBytes() {
+            return ownedBytes.remaining();
+        }
+
         public ByteBuffer bytes() {
             return ownedBytes.asReadOnlyBuffer();
         }
 
         SharedStorageEngine.OwnedDataBatch toOwnedDataBatch() {
-            return new SharedStorageEngine.OwnedDataBatch(leaderEpoch, firstOffset, lastOffset, ownedBytes.duplicate());
+            // OwnedDataBatch captures its own read-only view.
+            return new SharedStorageEngine.OwnedDataBatch(leaderEpoch, firstOffset, lastOffset, ownedBytes);
         }
     }
 }

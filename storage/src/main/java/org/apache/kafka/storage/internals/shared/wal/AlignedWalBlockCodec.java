@@ -57,7 +57,13 @@ final class AlignedWalBlockCodec {
     record Entry(WalRecord record, long walOffset, int length) { }
     record DecodedGroup(long id, List<Entry> records) { }
     record DecodedBlock(int length, int checksum, List<DecodedGroup> groups) { }
-    record EncodedBlock(ByteBuffer bytes, List<List<WalAppendResult>> groups) { }
+    record EncodedBlock(ByteBuffer bytes, List<List<WalAppendResult>> groups, int encodedBytes) {
+        // A difference within one alignment unit can leave the rounded length unchanged.
+        void verifyEncodedBytes(long expected) {
+            if (encodedBytes != expected)
+                throw new IllegalStateException("Encoded WAL length differs from admission");
+        }
+    }
 
     static ByteBuffer encode(long offset, long incarnationHigh, long incarnationLow,
                              int alignment, List<Group> groups) {
@@ -116,11 +122,13 @@ final class AlignedWalBlockCodec {
             WalRecordCodec.writeTo(output, WalRecord.groupCommit(group.id(), group.records().size()));
             locations.add(List.copyOf(groupLocations));
         }
+        int encodedBytes = output.position();
+        if (encodedBytes != unaligned) throw new IllegalStateException("WAL block size differs from encoded records");
         // The checksum covers the aligned tail, including all padding bytes.
         if (reuse) output.put(ZERO_PADDING, 0, output.remaining());
         output.putInt(CRC_OFFSET, checksum(output));
         output.position(0).limit(length);
-        return new EncodedBlock(output.asReadOnlyBuffer(), List.copyOf(locations));
+        return new EncodedBlock(output.asReadOnlyBuffer(), List.copyOf(locations), encodedBytes);
     }
 
     static DecodedBlock decode(ByteBuffer bytes, long expectedOffset, long incarnationHigh,

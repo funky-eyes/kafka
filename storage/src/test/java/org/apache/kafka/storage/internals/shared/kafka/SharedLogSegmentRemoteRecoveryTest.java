@@ -178,6 +178,38 @@ class SharedLogSegmentRemoteRecoveryTest {
     }
 
     @Test
+    void mixedAppendSkipsOnlyTheExactRemotePrefixAndPublishesTheWholeLogicalGroup() throws Exception {
+        MemoryRecords remote = records(0L, 3, 10L, "remote-a", "remote-b");
+        MemoryRecords local = records(2L, 4, 20L, "local-a", "local-b");
+        ByteBuffer input = ByteBuffer.allocate(remote.sizeInBytes() + local.sizeInBytes());
+        input.put(remote.buffer()).put(local.buffer()).flip();
+        MemoryRecords combined = MemoryRecords.readableRecords(input);
+        var batch = onlyBatch(remote);
+        var reference = remoteReference(123L, batch, batch.leaderEpoch(), batch.sizeInBytes(), crc32c(batch.bytes()));
+        File logDir = Files.createDirectory(tempDir.resolve("mixed-0")).toFile();
+        try (var engine = engine(tempDir.resolve("mixed-wal"))) {
+            engine.remoteIndex().restore(List.of(reference));
+            var segment = SharedLogSegment.open(logDir, 0L, new LogConfig(new Properties()),
+                new MockTime(), engine, PARTITION, false, "");
+            try {
+                assertThrows(IllegalStateException.class, () -> segment.append(2L, combined));
+                assertTrue(engine.localLocations(PARTITION, 0L, 4L).isEmpty());
+                assertEquals(0, segment.size());
+
+                segment.append(3L, combined);
+                var locations = engine.localLocations(PARTITION, 0L, 4L);
+                assertEquals(1, locations.size());
+                assertEquals(2L, locations.get(0).firstOffset());
+                assertEquals(local.buffer(), engine.readLocal(PARTITION, 3L).orElseThrow().payload());
+                assertEquals(combined.sizeInBytes(), segment.size());
+                assertEquals(4L, segment.readNextOffset());
+            } finally {
+                segment.close();
+            }
+        }
+    }
+
+    @Test
     void shouldMaterializeNewRemotePrefixWhenWalTailAlreadyRaisesLeo() throws Exception {
         MemoryRecords remoteRecords = records(0L, 3, 1500L, "remote-prefix-a", "remote-prefix-b");
         MemoryRecords tailRecords = records(2L, 4, 1600L, "wal-tail-a", "wal-tail-b");

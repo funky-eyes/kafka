@@ -157,7 +157,7 @@ public final class SharedUnifiedLog extends UnifiedLog {
                 }
                 tracker = experimentalOwnedTracker;
             }
-            append = appendAsLeaderTracked(records, leaderEpoch, origin, requestLocal, verificationGuard,
+            append = appendTrackedUnderRecoveryFence(records, leaderEpoch, origin, requestLocal, verificationGuard,
                 transactionVersion, settings.partition(), tracker, 1L);
         } finally {
             remoteRecoveryFence.readLock().unlock();
@@ -324,11 +324,7 @@ public final class SharedUnifiedLog extends UnifiedLog {
         }
     }
 
-    /**
-     * Experimental RF1 append entry point. It must not be exposed to broker
-     * requests until leadership, fetch visibility, recovery and ACK gating use
-     * the returned durable confirmation. The normal entry point stays synchronous.
-     */
+    /** Standalone entry for callers that supply their own tracker without holding the recovery fence. */
     TrackedAppend appendAsLeaderTracked(
         MemoryRecords records,
         int leaderEpoch,
@@ -341,6 +337,26 @@ public final class SharedUnifiedLog extends UnifiedLog {
         long generation
     ) {
         remoteRecoveryFence.readLock().lock();
+        try {
+            return appendTrackedUnderRecoveryFence(records, leaderEpoch, origin, requestLocal, verificationGuard,
+                transactionVersion, partition, tracker, generation);
+        } finally {
+            remoteRecoveryFence.readLock().unlock();
+        }
+    }
+
+    /** The caller holds the recovery read lock through tracker selection, reservation and publication. */
+    private TrackedAppend appendTrackedUnderRecoveryFence(
+        MemoryRecords records,
+        int leaderEpoch,
+        AppendOrigin origin,
+        RequestLocal requestLocal,
+        VerificationGuard verificationGuard,
+        short transactionVersion,
+        SharedPartitionId partition,
+        PartitionDurableOffsetTracker tracker,
+        long generation
+    ) {
         try {
             long lockStart = System.nanoTime();
             return withLogLock(() -> {
@@ -392,8 +408,6 @@ public final class SharedUnifiedLog extends UnifiedLog {
             });
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
-        } finally {
-            remoteRecoveryFence.readLock().unlock();
         }
     }
 

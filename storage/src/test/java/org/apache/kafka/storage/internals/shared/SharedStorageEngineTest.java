@@ -718,6 +718,59 @@ class SharedStorageEngineTest {
     }
 
     @Test
+    void confirmedReadRejectsAnAddressReplacedDuringBackendValidation() throws Exception {
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("rewritten-tail"), 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(wal, null, 0, 4096)) {
+            engine.appendOwnedBatchGroup(PARTITION, List.of(
+                new SharedStorageEngine.OwnedDataBatch(3, 100, 109, ByteBuffer.wrap(new byte[]{1}))))
+                .get(10, TimeUnit.SECONDS);
+            var stale = engine.uploadCandidates(PARTITION, 100, 110);
+            wal.onNextValidation = () -> {
+                engine.truncate(PARTITION, 3, 100).join();
+                engine.appendOwnedBatchGroup(PARTITION, List.of(
+                    new SharedStorageEngine.OwnedDataBatch(3, 100, 109, ByteBuffer.wrap(new byte[]{2})))).join();
+            };
+
+            assertThrows(WalCorruptionException.class, () -> engine.readBatches(PARTITION, 105, 1, false));
+            assertFalse(engine.isUploadCandidateCurrent(stale.get(0), 100, 110));
+            assertThrows(WalCorruptionException.class, () -> engine.readUploadCandidates(stale));
+            assertThrows(WalCorruptionException.class, () -> engine.readUploadBlock(stale));
+            assertEquals(2, engine.readLocal(PARTITION, 105).orElseThrow().payload().get());
+            assertEquals(2, engine.readLocalBatches(PARTITION, 105, 1, false).records().get(0).payload().get());
+        }
+    }
+
+    @Test
+    void mixedUploadRechecksEachTopicAndPartitionAtTheSameKafkaOffset() throws Exception {
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("mixed-addresses"), 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(wal, null, 0, 4096)) {
+            var partitions = List.of(PARTITION, new SharedPartitionId(1, 2, 1),
+                new SharedPartitionId(1, 3, 1), new SharedPartitionId(2, 3, 1));
+            var candidates = new ArrayList<SharedStorageEngine.UploadCandidate>();
+            for (int i = 0; i < partitions.size(); i++) {
+                SharedPartitionId partition = partitions.get(i);
+                engine.appendOwnedBatchGroup(partition, List.of(
+                    new SharedStorageEngine.OwnedDataBatch(3, 100, 109, ByteBuffer.wrap(new byte[]{(byte) i}))))
+                    .get(10, TimeUnit.SECONDS);
+                candidates.addAll(engine.uploadCandidates(partition, 100, 110));
+            }
+            var block = engine.readUploadBlock(candidates);
+            var records = engine.readUploadCandidates(candidates);
+            assertEquals(partitions.size(), block.size());
+            for (int i = 0; i < partitions.size(); i++) {
+                assertEquals(i, block.get(i).payload().get());
+                assertEquals(i, records.get(i).payload().get());
+            }
+
+            var shortened = new SharedStorageEngine.UploadCandidate(
+                PARTITION, new OffsetRange(101, 110), candidates.get(0).location());
+            assertThrows(WalCorruptionException.class, () -> engine.readUploadBlock(List.of(shortened)));
+            wal.onNextValidation = () -> engine.truncate(partitions.get(1), 4, 100).join();
+            assertThrows(WalCorruptionException.class, () -> engine.readUploadBlock(candidates));
+        }
+    }
+
+    @Test
     void incompleteConfirmedTailFallsBackWithoutDoubleCountingHits() throws Exception {
         var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("partial-tail"), 1024 * 1024, 4096));
         try (var engine = new SharedStorageEngine(wal, null, 0, 4096)) {

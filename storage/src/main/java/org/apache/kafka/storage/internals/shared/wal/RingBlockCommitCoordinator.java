@@ -198,9 +198,8 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         }
     }
 
-    private record Prepared(List<List<WalRecord>> groups, int length, long recordBytes) { }
-
-    private Prepared prepare(List<List<WalRecord>> input) {
+    /** The unreserved entry point must own, validate and size every group itself. */
+    CompletableFuture<List<List<WalAppendResult>>> appendGroups(List<List<WalRecord>> input) {
         if (input == null || input.isEmpty()) throw new IllegalArgumentException("Empty block");
         List<List<WalRecord>> groups = new ArrayList<>(input.size());
         long bytes = AlignedWalBlockCodec.HEADER_BYTES;
@@ -215,16 +214,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
             }
             groups.add(records);
         }
-        if (bytes > maxBlock) throw new IllegalArgumentException("Block too large");
-        int length = Math.toIntExact(((bytes + alignment - 1) / alignment) * alignment);
-        if (length > maxBlock) throw new IllegalArgumentException("Block too large");
-        long recordBytes = bytes - AlignedWalBlockCodec.HEADER_BYTES - (long) groups.size() * WalRecordCodec.HEADER_BYTES;
-        return new Prepared(groups, length, recordBytes);
-    }
-
-    /** One block may contain multiple atomic groups. Caller owns request aggregation. */
-    CompletableFuture<List<List<WalAppendResult>>> appendGroups(List<List<WalRecord>> input) {
-        return submitPrepared(prepare(input), null);
+        return submitPrepared(groups, bytes, null);
     }
 
     ParallelRingBlockWriter.OpenSubmission reserveOpen(int length) throws IOException {
@@ -269,25 +259,28 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         }
     }
 
-    CompletableFuture<List<List<WalAppendResult>>> submitOpen(
-        ParallelRingBlockWriter.OpenSubmission open, List<List<WalRecord>> input
-    ) {
-        return submitPrepared(prepare(input), open);
+    CompletableFuture<List<List<WalAppendResult>>> submitOpen(CoordinatedRingWalAdapter.SealedBlock block) {
+        return submitPrepared(block.groups, block.encodedBytes, block.reservation);
     }
 
     private CompletableFuture<List<List<WalAppendResult>>> submitPrepared(
-        Prepared prepared, ParallelRingBlockWriter.OpenSubmission open
+        List<List<WalRecord>> groups, long encodedBytes, ParallelRingBlockWriter.OpenSubmission open
     ) {
-        List<List<WalRecord>> groups = prepared.groups();
-        int length = prepared.length();
+        if (groups.isEmpty()) throw new IllegalArgumentException("Empty block");
+        if (encodedBytes > maxBlock) throw new IllegalArgumentException("Block too large");
+        long markerBytes = (long) groups.size() * WalRecordCodec.HEADER_BYTES;
+        long recordBytes = encodedBytes - AlignedWalBlockCodec.HEADER_BYTES - markerBytes;
+        if (recordBytes < (long) groups.size() * WalRecordCodec.MIN_RECORD_BYTES)
+            throw new IllegalArgumentException("Block cannot contain the admitted groups");
+        int length = Math.toIntExact(((encodedBytes + alignment - 1) / alignment) * alignment);
+        if (length > maxBlock) throw new IllegalArgumentException("Block too large");
         synchronized (lock) {
             try {
                 awaitRebaseLocked();
             } catch (IOException e) {
                 return CompletableFuture.failedFuture(e);
             }
-            // Reserve IDs in submission order. prepare() already owns and validates the group
-            // lists, so the writer can build the codec views without holding the admission path.
+            // Reserve IDs in submission order. Both paths own the validated group lists.
             long firstGroup = nextGroup;
             long after = Math.addExact(firstGroup, groups.size());
             AtomicReference<List<List<WalAppendResult>>> locations =
@@ -301,6 +294,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                     var block = writer.preferredWriteAlignment() == alignment
                             ? AlignedWalBlockCodec.encodeForWrite(offset, high, low, alignment, encoded)
                             : AlignedWalBlockCodec.encodeWithLocations(offset, high, low, alignment, encoded);
+                    block.verifyEncodedBytes(encodedBytes);
                     locations.set(block.groups());
                     return block.bytes();
                 };
@@ -308,7 +302,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
             } catch (IOException e) {
                 return CompletableFuture.failedFuture(e);
             }
-            Pending item = new Pending(submission.address(), after - 1, groups.size(), prepared.recordBytes(), locations);
+            Pending item = new Pending(submission.address(), after - 1, groups.size(), recordBytes, locations);
             pending.put(item.address.reservedStart(), item);
             nextGroup = after;
             submission.forced().whenComplete((address, error) -> onForced(error));

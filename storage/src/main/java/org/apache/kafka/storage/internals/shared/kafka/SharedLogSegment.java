@@ -297,16 +297,18 @@ public final class SharedLogSegment extends LogSegment {
     private List<SharedStorageEngine.OwnedDataBatch> batchesRequiringWal(
         List<KafkaRecordBatchAdapter.SerializedBatch> serialized
     ) throws IOException {
-        List<SharedStorageEngine.OwnedDataBatch> appendGroup = new ArrayList<>(serialized.size());
+        List<SharedStorageEngine.OwnedDataBatch> appendGroup = null;
         for (KafkaRecordBatchAdapter.SerializedBatch batch : serialized) {
             if (!offsetIndex().canAppendOffset(batch.lastOffset())) {
                 throw new LogSegmentOffsetOverflowException(this, batch.lastOffset());
             }
             if (!isRemoteDurable(batch)) {
+                if (serialized.size() == 1) return List.of(batch.toOwnedDataBatch());
+                if (appendGroup == null) appendGroup = new ArrayList<>(serialized.size());
                 appendGroup.add(batch.toOwnedDataBatch());
             }
         }
-        return appendGroup;
+        return appendGroup == null ? List.of() : appendGroup;
     }
 
     private void appendToWal(List<SharedStorageEngine.OwnedDataBatch> appendGroup) throws IOException {
@@ -334,7 +336,7 @@ public final class SharedLogSegment extends LogSegment {
     }
 
     private int materializeLogicalBatch(KafkaRecordBatchAdapter.SerializedBatch batch, int position) throws IOException {
-        int batchSize = batch.bytes().remaining();
+        int batchSize = batch.sizeInBytes();
         BatchMetadata metadata = new BatchMetadata(
             batch.firstOffset(),
             batch.lastOffset(),
@@ -389,11 +391,11 @@ public final class SharedLogSegment extends LogSegment {
         if (range.offsets().startOffset() != batch.firstOffset() ||
             range.offsets().endOffset() != Math.addExact(batch.lastOffset(), 1L) ||
             range.leaderEpoch() != batch.leaderEpoch() ||
-            range.objectLength() != batch.bytes().remaining()) {
+            range.objectLength() != batch.sizeInBytes()) {
             return false;
         }
         CRC32C checksum = new CRC32C();
-        checksum.update(batch.bytes().duplicate());
+        checksum.update(batch.bytes());
         return range.checksum() == checksum.getValue();
     }
 
