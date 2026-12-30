@@ -46,8 +46,10 @@ import org.apache.kafka.storage.internals.log.TimestampOffset;
 import org.apache.kafka.storage.internals.log.TransactionIndex;
 import org.apache.kafka.storage.internals.shared.SharedStorageEngine;
 import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
+import org.apache.kafka.storage.internals.shared.wal.WalAppendContext;
 import org.apache.kafka.storage.internals.shared.wal.WalCapacityExceededException;
 import org.apache.kafka.storage.internals.shared.wal.WalLocation;
+import org.apache.kafka.storage.internals.shared.wal.WalPipelineMetrics;
 
 import java.io.File;
 import java.io.IOException;
@@ -308,8 +310,17 @@ public final class SharedLogSegment extends LogSegment {
     }
 
     private void appendToWal(List<SharedStorageEngine.OwnedDataBatch> appendGroup) throws IOException {
-        if (!appendGroup.isEmpty()) {
-            await(storage.appendOwnedBatchGroup(partition, appendGroup));
+        if (appendGroup.isEmpty()) return;
+        var durable = storage.appendOwnedBatchGroup(partition, appendGroup);
+        if (!WalAppendContext.isFollower()) {
+            await(durable);
+            return;
+        }
+        long start = System.nanoTime();
+        try {
+            await(durable);
+        } finally {
+            storage.walPipelineMetrics().record(WalPipelineMetrics.Stage.FOLLOWER_WAIT, System.nanoTime() - start);
         }
     }
 

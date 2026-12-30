@@ -41,6 +41,9 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
     public static final int MAX_BLOCK_BYTES = AlignedWalBlockCodec.MAX_BLOCK_BYTES;
     record BlockMetrics(long blocks, long groups, long bytes, long maxGroupsPerBlock) { }
     private static final int ALIGNMENT = 4096;
+    // A follower fetcher waits for durability before processing its next partition.
+    // Keep a short opportunity to coalesce, but never extend the configured linger.
+    private static final long FOLLOWER_LINGER_NANOS = TimeUnit.MICROSECONDS.toNanos(250);
 
     private record Request(List<WalRecord> records, int bytes, CompletableFuture<Void> reserved,
                            CompletableFuture<List<WalAppendResult>> result) { }
@@ -50,6 +53,9 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
         private final List<Request> requests = new ArrayList<>();
         private int bytes = AlignedWalBlockCodec.HEADER_BYTES;
         private int reservedBytes;
+        private final long openedNanos = System.nanoTime();
+        private long sealedNanos;
+        private boolean followerWaiting;
 
         private OpenBlock(ParallelRingBlockWriter.OpenSubmission reservation, int reservedBytes) {
             this.reservation = reservation;
@@ -74,6 +80,7 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
     private final Set<Request> outstanding = Collections.newSetFromMap(new IdentityHashMap<>());
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
     private final Thread assembler;
+    private final WalPipelineMetrics pipelineMetrics;
     private OpenBlock activeBlock;
     private long outstandingBytes;
     private long blocks;
@@ -244,6 +251,7 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
                 new ParallelRingBlockWriter(
                         handle, allocator, checkpoint.metadataBytes(), capacity, ALIGNMENT,
                         identity.high(), identity.low(), 4, 128);
+        this.pipelineMetrics = writer.pipelineMetrics;
         this.coordinator =
                 new RingBlockCommitCoordinator(
                         allocator,
@@ -297,7 +305,10 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
             return failedSubmission(error);
         }
         Throwable rejected = null;
+        boolean expedite = lingerNanos > FOLLOWER_LINGER_NANOS && WalAppendContext.isFollower();
+        long lockStart = System.nanoTime();
         synchronized (lock) {
+            pipelineMetrics.record(WalPipelineMetrics.Stage.ADMISSION_LOCK, System.nanoTime() - lockStart);
             if (closing || failure != null)
                 return failedSubmission(new IOException("WAL closed", failure));
             if (outstanding.size() >= maxAdmissionGroups || request.bytes() > maxAdmissionBytes - outstandingBytes)
@@ -309,18 +320,24 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
             } catch (IOException error) {
                 rejected = normalize(error);
             }
+            boolean shortened = false;
             if (rejected == null) {
                 outstanding.add(request);
                 outstandingBytes += request.bytes();
+                if (expedite && !activeBlock.followerWaiting) {
+                    activeBlock.followerWaiting = true;
+                    shortened = true;
+                }
             }
-            // Intermediate appends leave the assembler's linger deadline unchanged. Opening or sealing a block
-            // changes its wait condition, including when sealing succeeds but the replacement cannot be reserved.
-            if (previous != activeBlock || (activeBlock != null && activeBlockIsFull())) lock.notifyAll();
+            // Wake once for a shorter deadline, or for a new/sealed/full block. Sealing can succeed
+            // even if the subsequent reservation is rejected.
+            if (shortened || previous != activeBlock || (activeBlock != null && activeBlockIsFull())) lock.notifyAll();
         }
         if (rejected != null) {
             if (!(rejected instanceof WalCapacityExceededException)) fail(rejected);
             return failedSubmission(rejected);
         }
+        pipelineMetrics.increment(WalPipelineMetrics.Event.ADMITTED);
         request.reserved().complete(null);
         return new AppendSubmission(request.reserved().copy(), request.result().copy());
     }
@@ -347,7 +364,13 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
                 try {
                     int nextLength = alignedLength(nextBytes);
                     if (nextLength > activeBlock.reservedBytes) {
-                        coordinator.growOpen(activeBlock.reservation, nextLength);
+                        pipelineMetrics.increment(WalPipelineMetrics.Event.GROW);
+                        // checkAdmission above fences failures. The aligned length is bounded by
+                        // maxBlock and this lock owns the sole open tail through sealing.
+                        if (!checkpoint.banked() || !activeBlock.reservation.tryGrowWithinGrant(nextLength)) {
+                            pipelineMetrics.increment(WalPipelineMetrics.Event.LOCKED_GROW);
+                            coordinator.growOpen(activeBlock.reservation, nextLength);
+                        }
                         activeBlock.reservedBytes = nextLength;
                     }
                     activeBlock.requests.add(request);
@@ -363,6 +386,7 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
         int length = alignedLength((long) AlignedWalBlockCodec.HEADER_BYTES + request.bytes());
         var reservation = coordinator.reserveOpen(length);
         activeBlock = new OpenBlock(reservation, length);
+        pipelineMetrics.increment(WalPipelineMetrics.Event.OPEN);
         activeBlock.requests.add(request);
         activeBlock.bytes += request.bytes();
     }
@@ -373,11 +397,13 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
 
     private void sealActive() throws IOException {
         coordinator.sealOpen(activeBlock.reservation);
+        activeBlock.sealedNanos = System.nanoTime();
         sealedBlocks.addLast(activeBlock);
         activeBlock = null;
     }
 
-    private static AppendSubmission failedSubmission(Throwable error) {
+    private AppendSubmission failedSubmission(Throwable error) {
+        pipelineMetrics.increment(WalPipelineMetrics.Event.REJECTED);
         return new AppendSubmission(CompletableFuture.failedFuture(error), CompletableFuture.failedFuture(error));
     }
 
@@ -386,6 +412,8 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
             while (true) {
                 OpenBlock block = awaitBlock();
                 if (block == null) return;
+                pipelineMetrics.record(WalPipelineMetrics.Stage.OPEN_TO_SEAL, block.sealedNanos - block.openedNanos);
+                pipelineMetrics.record(WalPipelineMetrics.Stage.SEALED_WAIT, System.nanoTime() - block.sealedNanos);
                 List<List<WalRecord>> groups = new ArrayList<>(block.requests.size());
                 for (Request request : block.requests) groups.add(request.records());
                 var completion = coordinator.submitOpen(block.reservation, groups);
@@ -401,6 +429,7 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
             while (sealedBlocks.isEmpty() && activeBlock == null && !closing && failure == null) lock.wait();
             if (failure != null || closing && sealedBlocks.isEmpty() && activeBlock == null) return null;
             if (!sealedBlocks.isEmpty()) return sealedBlocks.removeFirst();
+            pipelineMetrics.record(WalPipelineMetrics.Stage.ASSEMBLER_DELAY, System.nanoTime() - activeBlock.openedNanos);
             waitForActiveBlock();
             if (failure != null) return null;
             if (sealedBlocks.isEmpty()) sealActive();
@@ -412,11 +441,17 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
         return activeBlock.requests.size() >= maxAdmissionGroups || activeBlock.bytes >= maxBlock;
     }
 
-    /** Caller holds the admission lock; waiting releases it for more appends. */
+    static long remainingLingerNanos(long configured, long opened, long now, boolean followerWaiting) {
+        long budget = followerWaiting ? Math.min(configured, FOLLOWER_LINGER_NANOS) : configured;
+        // Subtract timestamps before comparing, including when nanoTime wraps around.
+        return Math.max(0L, budget - (now - opened));
+    }
+
+    /** The first reservation starts the budget. Neither scheduling delays nor wakeups restart it. */
     private void waitForActiveBlock() throws InterruptedException {
-        long deadline = System.nanoTime() + lingerNanos;
         while (!closing && failure == null && sealedBlocks.isEmpty() && !activeBlockIsFull()) {
-            long remaining = deadline - System.nanoTime();
+            long remaining = remainingLingerNanos(lingerNanos, activeBlock.openedNanos, System.nanoTime(),
+                activeBlock.followerWaiting);
             if (remaining <= 0) return;
             TimeUnit.NANOSECONDS.timedWait(lock, remaining);
         }
@@ -445,7 +480,8 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
         }
         for (int i = 0; i < batch.size(); i++) {
             if (cause == null) batch.get(i).result().complete(results.get(i));
-            else batch.get(i).result().completeExceptionally(cause);
+            else if (batch.get(i).result().completeExceptionally(cause))
+                pipelineMetrics.increment(WalPipelineMetrics.Event.FAILED);
         }
     }
 
@@ -473,12 +509,18 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
         }
         for (Request request : failed) {
             request.reserved().completeExceptionally(error);
-            request.result().completeExceptionally(error);
+            if (request.result().completeExceptionally(error)) pipelineMetrics.increment(WalPipelineMetrics.Event.FAILED);
         }
     }
 
     @Override
     public boolean supportsCachedRead() {
+        return true;
+    }
+
+    @Override
+    public boolean ownsExactReadPayloads() {
+        // Both read paths call RingBlockCommitCoordinator.copySelectedEntry before unpinning.
         return true;
     }
 
@@ -570,6 +612,10 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
     @Override
     public WalDurabilityStats durabilityStats() {
         return coordinator.durabilityStats();
+    }
+
+    public WalPipelineMetrics pipelineMetrics() {
+        return pipelineMetrics;
     }
 
     BlockMetrics blockMetrics() {

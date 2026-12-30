@@ -258,6 +258,9 @@ public final class RemoteObjectIndex {
     public Iterator<RangeReference> rangesFrom(SharedPartitionId partition, long offset) {
         Objects.requireNonNull(partition, "partition");
         if (offset < 0) throw new IllegalArgumentException("offset must be non-negative");
+        // Only the highest exclusive end can rule out later ranges past a hole.
+        Long end = highestRangeEnds.get(partition);
+        if (end == null || offset >= end) return Collections.emptyIterator();
         NavigableMap<Long, RangeReference> ranges = byPartition.get(partition);
         if (ranges == null) return Collections.emptyIterator();
         Map.Entry<Long, RangeReference> floor = ranges.floorEntry(offset);

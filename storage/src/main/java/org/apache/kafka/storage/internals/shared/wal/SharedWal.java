@@ -63,6 +63,15 @@ public interface SharedWal extends AutoCloseable {
         return false;
     }
 
+    /**
+     * True only if each DATA record from read and readBatch owns an immutable, exact-sized
+     * heap payload independent of the backend, its I/O buffers and every enclosing block.
+     * This permits retaining cold reads without another copy or exposing a borrowed slice.
+     */
+    default boolean ownsExactReadPayloads() {
+        return false;
+    }
+
     /** Check backend lifecycle and failure fences before returning a cached record. */
     default void validateCachedRead() throws IOException {
     }

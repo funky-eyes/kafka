@@ -92,6 +92,8 @@ final class BlockRingAllocator {
     private OpenAddress openTail;
     private long nextWindowGroup;
     private long head;
+    // Holds the initial extent while an OPEN entry owns the tail. Its live end
+    // is tracked on the token and folded back into this cursor at seal time.
     private long reservedTail;
     private long committedTail;
     private volatile boolean fenced;
@@ -116,7 +118,8 @@ final class BlockRingAllocator {
 
     long usedBytes() {
         synchronized (lock) {
-            return reservedTail - head;
+            // An open tail owns only the bytes it has actually claimed, including wrap padding.
+            return (openTail == null ? reservedTail : openTail.end) - head;
         }
     }
 
@@ -228,11 +231,41 @@ final class BlockRingAllocator {
 
     record WindowAddress(Address address, long firstGroupId, int groupCount) { }
 
-    static final class OpenAddress {
+    final class OpenAddress {
         private final Entry entry;
+        private long growthLimit;
+        // Metrics can read the claimed end under the allocator lock while the adapter
+        // extends its exclusive tail under the admission lock.
+        private volatile long end;
 
         private OpenAddress(Entry entry) {
             this.entry = entry;
+            this.end = entry.address.end();
+            refreshLimit();
+        }
+
+        /** Under the allocator lock. Head advancement can only increase this grant. */
+        private void refreshLimit() {
+            Address address = entry.address;
+            long start = address.blockStart();
+            long free = capacity - (start - head);
+            growthLimit = Math.min(Math.min(free, capacity - address.physical()), Long.MAX_VALUE - start);
+        }
+
+        /**
+         * The adapter serializes all growth and sealing of this token under its admission lock.
+         * No other reservation can pass an open tail. A stale limit is conservative and must
+         * be rechecked against the current head before reporting insufficient space.
+         */
+        boolean tryGrowWithinGrant(int length) throws IOException {
+            validateLength(length);
+            checkOpen();
+            if (openTail != this) throw new IOException("WAL block is not the open tail reservation");
+            long start = entry.address.blockStart();
+            if (length < end - start) throw new IOException("Cannot shrink open block");
+            if (length > growthLimit) return false;
+            end = start + length;
+            return true;
         }
     }
 
@@ -262,7 +295,7 @@ final class BlockRingAllocator {
             checkOpen();
             Entry entry = requireOpen(open);
             Address old = entry.address;
-            if (length < old.end() - old.blockStart()) throw new IOException("Cannot shrink open block");
+            if (length < open.end - old.blockStart()) throw new IOException("Cannot shrink open block");
             if (length > capacity - old.physical()) throw new CapacityException("Open block reaches ring end");
             final long end;
             try {
@@ -271,11 +304,8 @@ final class BlockRingAllocator {
                 throw new IOException("WAL logical address space exhausted", exhausted);
             }
             if (end - head > capacity) throw new CapacityException("Ring capacity exceeded");
-            if (end != old.end()) {
-                entry.address = new Address(old.reservedStart(), old.blockStart(), end, old.physical(),
-                    old.generation(), old.padding());
-                reservedTail = end;
-            }
+            open.refreshLimit();
+            open.end = end;
         }
     }
 
@@ -283,6 +313,12 @@ final class BlockRingAllocator {
         synchronized (lock) {
             checkOpen();
             Entry entry = requireOpen(open);
+            Address old = entry.address;
+            if (open.end != old.end()) {
+                entry.address = new Address(old.reservedStart(), old.blockStart(), open.end, old.physical(),
+                    old.generation(), old.padding());
+                reservedTail = open.end;
+            }
             entry.state = State.RESERVED;
             openTail = null;
             return entry.address;

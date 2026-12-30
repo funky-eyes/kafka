@@ -23,6 +23,7 @@ import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
 import org.apache.kafka.storage.internals.shared.wal.CoordinatedRingWalAdapter;
 import org.apache.kafka.storage.internals.shared.wal.FileChannelWalIoBackend;
 import org.apache.kafka.storage.internals.shared.wal.FileSharedWal;
+import org.apache.kafka.storage.internals.shared.wal.WalAppendContext;
 import org.apache.kafka.storage.internals.shared.wal.WalRecord;
 
 import com.yammer.metrics.core.Gauge;
@@ -57,6 +58,10 @@ class SharedStorageMetricsTest {
         MetricName bytesName = metricName("WalBlockRecordBytes", brokerId);
         MetricName maxName = metricName("WalMaxGroupsPerBlock", brokerId);
         MetricName trackedName = metricName("WalTrackedAppendCount", brokerId);
+        MetricName admitted = metricName("WalGroupAdmittedCount", brokerId);
+        MetricName lockWait = metricName("WalAdmissionLockWaitCount", brokerId);
+        MetricName callback = metricName("WalTailToCallbackCount", brokerId);
+        MetricName checkpoint = metricName("WalCheckpointOnlyForceCount", brokerId);
         MetricName nonBlockingName = metricName("WalNonBlockingRequestCount", brokerId);
         MetricName earlyAckName = metricName("WalEarlyAckAdmissionCount", brokerId);
         var wal = CoordinatedRingWalAdapter.create(tempDir.resolve("metric-block-wal"),
@@ -80,12 +85,53 @@ class SharedStorageMetricsTest {
             assertEquals(3L, ((Number) gauge(groupsName).value()).longValue());
             assertTrue(((Number) gauge(bytesName).value()).longValue() > 0);
             assertTrue(((Number) gauge(maxName).value()).longValue() >= 1);
+            assertEquals(3L, ((Number) gauge(admitted).value()).longValue());
+            assertEquals(3L, ((Number) gauge(lockWait).value()).longValue());
+            assertEquals(blocks, ((Number) gauge(callback).value()).longValue());
+            // Legacy tail publication uses two separate checkpoint forces per cohort.
+            assertEquals(2L * wal.durabilityStats().durabilityBatchCount(),
+                ((Number) gauge(checkpoint).value()).longValue());
+        }
+        for (var name : List.of(admitted, lockWait, callback, checkpoint)) {
+            assertFalse(KafkaYammerMetrics.defaultRegistry().allMetrics().containsKey(name));
         }
         assertFalse(KafkaYammerMetrics.defaultRegistry().allMetrics().containsKey(blockName));
         assertFalse(KafkaYammerMetrics.defaultRegistry().allMetrics().containsKey(groupsName));
         assertFalse(KafkaYammerMetrics.defaultRegistry().allMetrics().containsKey(trackedName));
         assertFalse(KafkaYammerMetrics.defaultRegistry().allMetrics().containsKey(nonBlockingName));
         assertFalse(KafkaYammerMetrics.defaultRegistry().allMetrics().containsKey(earlyAckName));
+    }
+
+    @Test
+    void scopesConfirmedCachePressureByAppendRole() throws Exception {
+        int brokerId = 107;
+        var preferred = metricName("WalConfirmedPreferredBytes", brokerId);
+        var follower = metricName("WalConfirmedFollowerBytes", brokerId);
+        var preferredInserted = metricName("WalConfirmedPreferredInsertedBytes", brokerId);
+        var followerInserted = metricName("WalConfirmedFollowerInsertedBytes", brokerId);
+        var preferredEvicted = metricName("WalConfirmedPreferredEvictedBytes", brokerId);
+        var followerEvicted = metricName("WalConfirmedFollowerEvictedBytes", brokerId);
+        try (var backend = new FileChannelWalIoBackend();
+             var engine = new SharedStorageEngine(CoordinatedRingWalAdapter.create(
+                 tempDir.resolve("metric-role-wal"), backend, 65536L, 4096, 0, 8, 8192L));
+             var metrics = new SharedStorageMetrics(engine, brokerId)) {
+            engine.appendOwnedBatchGroup(PARTITION, List.of(
+                new SharedStorageEngine.OwnedDataBatch(3, 0, 0, ByteBuffer.wrap(new byte[2]))))
+                .get(10, TimeUnit.SECONDS);
+            try (var ignored = WalAppendContext.follower()) {
+                engine.appendOwnedBatchGroup(PARTITION, List.of(
+                    new SharedStorageEngine.OwnedDataBatch(3, 1, 1, ByteBuffer.wrap(new byte[1]))))
+                    .get(10, TimeUnit.SECONDS);
+            }
+            assertEquals(194L, gauge(preferred).value());
+            assertEquals(193L, gauge(follower).value());
+            assertEquals(194L, gauge(preferredInserted).value());
+            assertEquals(193L, gauge(followerInserted).value());
+            assertEquals(0L, gauge(preferredEvicted).value());
+            assertEquals(0L, gauge(followerEvicted).value());
+        }
+        for (var metric : List.of(preferred, follower, preferredInserted, followerInserted, preferredEvicted, followerEvicted))
+            assertFalse(KafkaYammerMetrics.defaultRegistry().allMetrics().containsKey(metric));
     }
 
     @Test

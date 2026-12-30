@@ -30,6 +30,7 @@ import org.apache.kafka.storage.internals.shared.wal.CoordinatedRingWalAdapter;
 import org.apache.kafka.storage.internals.shared.wal.FileChannelWalIoBackend;
 import org.apache.kafka.storage.internals.shared.wal.FileSharedWal;
 import org.apache.kafka.storage.internals.shared.wal.SharedWal;
+import org.apache.kafka.storage.internals.shared.wal.WalAppendContext;
 import org.apache.kafka.storage.internals.shared.wal.WalAppendResult;
 import org.apache.kafka.storage.internals.shared.wal.WalCorruptionException;
 import org.apache.kafka.storage.internals.shared.wal.WalLocation;
@@ -447,6 +448,39 @@ class SharedStorageEngineTest {
     }
 
     @Test
+    void captureFollowerRoleBeforeWalCompletionAndKeepDeclinedWritesOutOfBothCaches() throws Exception {
+        var backend = new ReadMutationWal(new FileSharedWal(tempDir.resolve("role-buffer"), 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(backend, null, 2048, 4 * 193)) {
+            var preferred = new SharedStorageEngine.OwnedDataBatch(3, 0, 0, ByteBuffer.wrap(new byte[] {1}));
+            engine.appendOwnedBatchGroup(PARTITION, List.of(preferred)).get(10, TimeUnit.SECONDS);
+            var gate = new CompletableFuture<Void>();
+            backend.nextAppendGate = gate;
+            CompletableFuture<List<WalLocation>> pending;
+            try (var ignored = WalAppendContext.follower()) {
+                pending = engine.appendOwnedBatchGroup(PARTITION, List.of(
+                    new SharedStorageEngine.OwnedDataBatch(3, 1, 1, ByteBuffer.wrap(new byte[] {2})),
+                    new SharedStorageEngine.OwnedDataBatch(3, 2, 2, ByteBuffer.wrap(new byte[580])),
+                    new SharedStorageEngine.OwnedDataBatch(3, 3, 3, ByteBuffer.wrap(new byte[] {3, 4}).limit(1))));
+            }
+            assertFalse(WalAppendContext.isFollower());
+            assertEquals(0, engine.confirmedResidentBytes(true));
+            gate.complete(null);
+            pending.get(10, TimeUnit.SECONDS);
+            assertEquals(193, engine.confirmedResidentBytes(true));
+            assertEquals(193, engine.confirmedResidentBytes(false));
+            assertEquals(386, engine.localCacheBytes(), "declined writes must not spill into the secondary cache");
+            var bodies = engine.readUploadBlock(engine.uploadCandidates(PARTITION, 0, 4));
+            assertEquals(4, bodies.size());
+            assertEquals(1, bodies.get(0).payload().get());
+            assertEquals(2, bodies.get(1).payload().get());
+            assertEquals(580, bodies.get(2).payload().remaining());
+            assertEquals(3, bodies.get(3).payload().get());
+            assertEquals(2, engine.uploadBufferHitCount());
+            assertEquals(2, engine.uploadWalBatchCount());
+        }
+    }
+
+    @Test
     void durableRingHeadReleasesOnlyTheReclaimedConfirmedBodies() throws Exception {
         Path path = tempDir.resolve("upload-buffer-ring");
         var checkpoint = new LocalRemoteObjectCheckpoint(tempDir.resolve("upload-buffer-remote"));
@@ -652,6 +686,84 @@ class SharedStorageEngineTest {
     }
 
     @Test
+    void confirmedTailHonorsReadBudgetAndBackendFence() throws Exception {
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("hot-tail"), 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(wal, null, 0, 4096)) {
+            engine.appendOwnedBatchGroup(PARTITION, List.of(
+                new SharedStorageEngine.OwnedDataBatch(3, 100, 109, ByteBuffer.wrap(new byte[]{1, 2})),
+                new SharedStorageEngine.OwnedDataBatch(3, 110, 119, ByteBuffer.wrap(new byte[]{3}))))
+                .get(10, TimeUnit.SECONDS);
+
+            var incomplete = engine.readBatches(PARTITION, 105, 1, false);
+            assertTrue(incomplete.firstBatchIncomplete());
+            assertTrue(incomplete.batches().isEmpty());
+            var single = engine.readBatches(PARTITION, 105, 1, true);
+            assertEquals(100, single.firstBatchOffset());
+            assertEquals(2, single.sizeInBytes());
+            assertTrue(single.reusableSingleBatch());
+            assertTrue(single.batches().get(0).isReadOnly());
+            single.batches().get(0).get();
+            var both = engine.readBatches(PARTITION, 100, 3, false);
+            assertEquals(List.of(ByteBuffer.wrap(new byte[]{1, 2}), ByteBuffer.wrap(new byte[]{3})), both.batches());
+            assertFalse(both.reusableSingleBatch());
+            assertEquals(3, engine.localCacheHitCount());
+            assertEquals(0, wal.reads);
+            wal.failCachedRead = true;
+            assertThrows(IOException.class, () -> engine.readBatches(PARTITION, 100, 3, false));
+            wal.failCachedRead = false;
+            wal.onNextValidation = () -> engine.truncate(PARTITION, 4, 110).join();
+            assertThrows(WalCorruptionException.class, () -> engine.readBatches(PARTITION, 100, 3, false));
+            assertTrue(engine.readBatches(PARTITION, 110, 3, false).batches().isEmpty());
+        }
+    }
+
+    @Test
+    void incompleteConfirmedTailFallsBackWithoutDoubleCountingHits() throws Exception {
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("partial-tail"), 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(wal, null, 0, 4096)) {
+            engine.appendOwnedBatchGroup(PARTITION, List.of(
+                new SharedStorageEngine.OwnedDataBatch(3, 100, 109, ByteBuffer.wrap(new byte[]{1}))))
+                .get(10, TimeUnit.SECONDS);
+            append(engine, 110, 119, 2);
+            engine.appendOwnedBatchGroup(PARTITION, List.of(
+                new SharedStorageEngine.OwnedDataBatch(3, 130, 139, ByteBuffer.wrap(new byte[]{3}))))
+                .get(10, TimeUnit.SECONDS);
+            var read = engine.readBatches(PARTITION, 100, 3, false);
+            assertEquals(List.of(ByteBuffer.wrap(new byte[]{1}), ByteBuffer.wrap(new byte[]{2}),
+                ByteBuffer.wrap(new byte[]{3})), read.batches());
+            assertEquals(2, engine.localCacheHitCount());
+            assertEquals(1, engine.localCacheMissCount());
+            assertEquals(1, wal.reads);
+            assertEquals(130, engine.readBatches(PARTITION, 125, 1, false).firstBatchOffset());
+        }
+    }
+
+    @Test
+    void onlyExplicitlyOwnedRingReadsCanReuseColdPayloads() throws Exception {
+        try (var backend = new FileChannelWalIoBackend();
+             var engine = new SharedStorageEngine(CoordinatedRingWalAdapter.createWithBankedCheckpoints(
+                 tempDir.resolve("owned-cold"), backend, 16 * 4096L, 4096, 0, 16, 16 * 4096L), null, 129)) {
+            append(engine, 100, 109, 1);
+            append(engine, 110, 119, 2);
+            var cold = engine.readBatches(PARTITION, 100, 1, false);
+            assertTrue(cold.reusableSingleBatch());
+            assertEquals(1, engine.localCacheMissCount());
+            assertEquals(129, engine.localCacheBytes());
+            var second = engine.readLocal(PARTITION, 110).orElseThrow();
+            assertSame(second, engine.readLocal(PARTITION, 110).orElseThrow());
+            assertEquals(1, engine.localCacheEvictionCount());
+            assertEquals(1, cold.batches().get(0).get(), "the first result survives eviction");
+        }
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("unknown-cold"), 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(wal, null, 129)) {
+            append(engine, 100, 109, 1);
+            assertFalse(engine.readBatches(PARTITION, 100, 1, false).reusableSingleBatch());
+            assertTrue(engine.readBatches(PARTITION, 100, 1, false).reusableSingleBatch());
+            assertEquals(1, wal.reads);
+        }
+    }
+
+    @Test
     void selectedLocalBatchCannotBeReplacedAtSameOffsetsEpochAndLength() throws Exception {
         try (SharedStorageEngine engine = engine("selected-local-replaced")) {
             append(engine, 100, 109, 1);
@@ -677,6 +789,7 @@ class SharedStorageEngineTest {
     private static final class ReadMutationWal implements SharedWal {
         private final SharedWal delegate;
         private Runnable onNextRead;
+        private Runnable onNextValidation;
         private int reads;
         private boolean failCachedRead;
         private CompletableFuture<Void> nextAppendGate;
@@ -708,6 +821,9 @@ class SharedStorageEngineTest {
         public void validateCachedRead() throws IOException {
             if (failCachedRead) throw new IOException("injected cache read fence");
             delegate.validateCachedRead();
+            Runnable hook = onNextValidation;
+            onNextValidation = null;
+            if (hook != null) hook.run();
         }
 
         @Override

@@ -50,8 +50,13 @@ class RemoteObjectIndexTest {
         assertEquals(30, index.findForAppend(PARTITION, 199).orElseThrow().objectId());
         assertTrue(index.findForAppend(PARTITION, 100).isEmpty());
         assertTrue(index.findForAppend(PARTITION, 200).isEmpty());
+        assertEquals(30, index.rangesFrom(PARTITION, 100).next().objectId());
+        assertFalse(index.rangesFrom(PARTITION, 200).hasNext());
+        assertFalse(index.rangesFrom(OTHER_PARTITION, 20).hasNext());
         index.add(object(11, 200, 250, 456));
         index.add(object(12, 150, 200, 888));
+        assertEquals(11, index.rangesFrom(PARTITION, 200).next().objectId());
+        assertFalse(index.rangesFrom(PARTITION, Long.MAX_VALUE).hasNext());
         assertEquals(12, index.findForAppend(PARTITION, 150).orElseThrow().objectId());
         for (long offset : new long[] {0, 49, 50, 99, 100, 149, 150, 199, 200, 249, 250, Long.MAX_VALUE}) {
             assertEquals(index.find(PARTITION, offset), index.findForAppend(PARTITION, offset));

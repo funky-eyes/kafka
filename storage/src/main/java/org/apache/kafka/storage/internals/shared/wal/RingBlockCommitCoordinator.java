@@ -169,6 +169,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         this.committedTail = state.tail();
         this.nextGroup = Math.addExact(state.lastGroup(), 1);
         this.sharedBarriers = writer.transferBarrierOwnership(checkpoint, this::scheduleBarrier);
+        checkpoint.observeForces(writer.pipelineMetrics);
     }
 
     private static BlockRingCheckpoint.State recoverEmpty(BlockRingAllocator allocator,
@@ -366,7 +367,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                     }
                 }
                 if (cohort.isEmpty()) {
-                    writer.forceWrittenOrCheckpoint();
+                    writer.forceWrittenOrCheckpoint(false);
                     continue;
                 }
                 checkpointTail(tail, cohort.get(cohort.size() - 1).lastId);
@@ -381,13 +382,14 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
 
     private void checkpointTail(long tail, long lastGroup) throws IOException {
         if (sharedBarriers) {
-            checkpoint.advanceTail(tail, lastGroup, writer::forceWrittenOrCheckpoint);
+            checkpoint.advanceTail(tail, lastGroup, () -> writer.forceWrittenOrCheckpoint(true));
         } else {
             checkpoint.advanceTail(tail, lastGroup);
         }
     }
 
     private boolean publishCheckpointedCohort(List<Pending> cohort, long tail) throws IOException {
+        long checkpointNanos = System.nanoTime();
         synchronized (lock) {
             if (failure != null) return false;
             allocator.tailCheckpointForced(tail);
@@ -402,7 +404,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
             durableCohorts++;
             durableGroups += cohortGroups;
             maxGroupsPerCohort = Math.max(maxGroupsPerCohort, cohortGroups);
-            completions.execute(() -> complete(cohort));
+            completions.execute(() -> complete(cohort, checkpointNanos));
             return true;
         }
     }
@@ -812,7 +814,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
 
     WalDurabilityStats durabilityStats() {
         synchronized (lock) {
-            return new WalDurabilityStats(durableCohorts, durableGroups, durableBytes, 0, maxGroupsPerCohort);
+            return writer.pipelineMetrics.durabilityStats(durableCohorts, durableGroups, durableBytes, maxGroupsPerCohort);
         }
     }
 
@@ -822,9 +824,10 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                 || Thread.currentThread() == completionThread;
     }
 
-    private void complete(List<Pending> cohort) {
+    private void complete(List<Pending> cohort, long checkpointNanos) {
         try {
             for (Pending item : cohort) {
+                writer.pipelineMetrics.record(WalPipelineMetrics.Stage.TAIL_TO_CALLBACK, System.nanoTime() - checkpointNanos);
                 item.result.complete(item.locations.get());
                 synchronized (lock) {
                     Committed block = committed.get(item.address.blockStart());

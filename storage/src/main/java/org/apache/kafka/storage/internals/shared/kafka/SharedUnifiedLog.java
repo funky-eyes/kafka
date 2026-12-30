@@ -37,6 +37,8 @@ import org.apache.kafka.storage.internals.log.UnifiedLog;
 import org.apache.kafka.storage.internals.log.VerificationGuard;
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats;
 import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
+import org.apache.kafka.storage.internals.shared.wal.WalAppendContext;
+import org.apache.kafka.storage.internals.shared.wal.WalPipelineMetrics;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -71,6 +73,12 @@ public final class SharedUnifiedLog extends UnifiedLog {
     private volatile ExperimentalAsyncSettings experimentalAsyncSettings;
     private final Object experimentalTrackerLock = new Object();
     private PartitionDurableOffsetTracker experimentalOwnedTracker;
+    private WalPipelineMetrics pipelineMetrics;
+
+    // The factory installs one recorder per storage engine before publishing this log.
+    void attachPipelineMetrics(WalPipelineMetrics metrics) {
+        pipelineMetrics = Objects.requireNonNull(metrics, "metrics");
+    }
 
     void enableExperimentalAsyncAppend(SharedPartitionId partition, int maxGroups, long maxBytes) {
         enableExperimentalAsyncAppend(partition, maxGroups, maxBytes, () -> { }, () -> { });
@@ -265,20 +273,17 @@ public final class SharedUnifiedLog extends UnifiedLog {
 
     @Override
     public LogAppendInfo appendAsFollower(MemoryRecords records, int leaderEpoch) {
-        if (experimentalAsyncSettings != null) {
-            remoteRecoveryFence.writeLock().lock();
-            try {
-                drainExperimentalAppend();
-                return super.appendAsFollower(records, leaderEpoch);
-            } finally {
-                remoteRecoveryFence.writeLock().unlock();
-            }
-        }
-        remoteRecoveryFence.readLock().lock();
+        boolean drain = experimentalAsyncSettings != null;
+        var fence = drain ? remoteRecoveryFence.writeLock() : remoteRecoveryFence.readLock();
+        fence.lock();
         try {
-            return super.appendAsFollower(records, leaderEpoch);
+            if (drain) drainExperimentalAppend();
+            if (pipelineMetrics != null) pipelineMetrics.increment(WalPipelineMetrics.Event.FOLLOWER);
+            try (var ignored = WalAppendContext.follower()) {
+                return super.appendAsFollower(records, leaderEpoch);
+            }
         } finally {
-            remoteRecoveryFence.readLock().unlock();
+            fence.unlock();
         }
     }
 
@@ -291,6 +296,10 @@ public final class SharedUnifiedLog extends UnifiedLog {
         VerificationGuard verificationGuard,
         short transactionVersion
     ) {
+        if (pipelineMetrics != null) {
+            pipelineMetrics.increment(WalPipelineMetrics.Event.LEADER_SYNC);
+            if (origin == AppendOrigin.CLIENT) pipelineMetrics.increment(WalPipelineMetrics.Event.CLIENT_SYNC);
+        }
         if (experimentalAsyncSettings != null) {
             remoteRecoveryFence.writeLock().lock();
             try {
@@ -333,7 +342,13 @@ public final class SharedUnifiedLog extends UnifiedLog {
     ) {
         remoteRecoveryFence.readLock().lock();
         try {
+            long lockStart = System.nanoTime();
             return withLogLock(() -> {
+                if (pipelineMetrics != null) {
+                    pipelineMetrics.record(WalPipelineMetrics.Stage.LOG_LOCK, System.nanoTime() - lockStart);
+                    pipelineMetrics.increment(WalPipelineMetrics.Event.LEADER_TRACKED);
+                    if (origin == AppendOrigin.CLIENT) pipelineMetrics.increment(WalPipelineMetrics.Event.CLIENT_TRACKED);
+                }
                 ExperimentalVisibility visibility = experimentalVisibility.get();
                 if (visibility == null) {
                     LogOffsetMetadata initial = super.logEndOffsetMetadata();
@@ -349,6 +364,13 @@ public final class SharedUnifiedLog extends UnifiedLog {
                         LogAppendInfo info = super.appendAsLeader(
                             records, leaderEpoch, origin, requestLocal, verificationGuard, transactionVersion);
                         LogOffsetMetadata appended = scope.hasReservation() ? super.logEndOffsetMetadata() : null;
+                        if (appended == null && pipelineMetrics != null) {
+                            pipelineMetrics.increment(WalPipelineMetrics.Event.NO_RESERVATION);
+                            // UnifiedLog returns the original offsets for a valid duplicate without
+                            // calling the segment. Empty input can also skip the segment.
+                            if (origin == AppendOrigin.CLIENT && info.validBytes() > 0 && info.lastOffset() >= 0L)
+                                pipelineMetrics.increment(WalPipelineMetrics.Event.CLIENT_DUPLICATE);
+                        }
                         scope.publish();
                         CompletableFuture<Void> confirmation = info.lastOffset() < 0L
                             ? CompletableFuture.completedFuture(null)

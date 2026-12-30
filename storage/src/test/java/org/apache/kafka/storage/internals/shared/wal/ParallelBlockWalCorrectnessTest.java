@@ -82,6 +82,107 @@ class ParallelBlockWalCorrectnessTest {
     }
 
     @Test
+    void openGrantChargesOnlyClaimedBytesAndRefreshesAfterRetirement() throws Exception {
+        var allocator = new BlockRingAllocator(CAPACITY, ALIGNMENT);
+        var first = allocator.reserve(2 * ALIGNMENT);
+        var second = allocator.reserve(2 * ALIGNMENT);
+        allocator.dataForced(first);
+        allocator.dataForced(second);
+        allocator.tailCheckpointForced(second.end());
+        var retirements = allocator.prepareRetirements(List.of(first, second));
+        allocator.headCheckpointsForced(retirements.get(0));
+
+        var open = allocator.reserveOpen(ALIGNMENT);
+        assertEquals(3L * ALIGNMENT, allocator.usedBytes());
+        assertTrue(open.tryGrowWithinGrant(2 * ALIGNMENT));
+        assertEquals(CAPACITY, allocator.usedBytes());
+        assertEquals(second.end(), allocator.contiguousForcedTail());
+        assertThrows(IOException.class, () -> allocator.reserve(ALIGNMENT));
+        assertThrows(IOException.class, () -> open.tryGrowWithinGrant(ALIGNMENT));
+        assertThrows(IOException.class, () -> allocator.growOpen(open, ALIGNMENT));
+        assertFalse(open.tryGrowWithinGrant(3 * ALIGNMENT));
+        assertThrows(BlockRingAllocator.CapacityException.class, () -> allocator.growOpen(open, 3 * ALIGNMENT));
+
+        allocator.headCheckpointsForced(retirements.get(1));
+        assertEquals(2L * ALIGNMENT, allocator.usedBytes());
+        assertFalse(open.tryGrowWithinGrant(3 * ALIGNMENT));
+        allocator.growOpen(open, 3 * ALIGNMENT);
+        assertTrue(open.tryGrowWithinGrant(4 * ALIGNMENT));
+        var sealed = allocator.sealOpen(open);
+        assertEquals(2 * CAPACITY, sealed.end());
+        assertEquals(CAPACITY, allocator.usedBytes());
+        assertThrows(IOException.class, () -> open.tryGrowWithinGrant(4 * ALIGNMENT));
+        allocator.dataForced(sealed);
+        allocator.tailCheckpointForced(sealed.end());
+        assertEquals(sealed.end(), allocator.committedTail());
+    }
+
+    @Test
+    void openGrantChargesWrapPaddingAndSealsTheExactPhysicalExtent() throws Exception {
+        long origin = CAPACITY - ALIGNMENT;
+        var ring = BlockRingAllocator.recover(CAPACITY, ALIGNMENT, origin, origin,
+            new BlockRingRecovery.Scan(List.of(), -1));
+        var open = ring.reserveOpen(2 * ALIGNMENT);
+        assertEquals(3L * ALIGNMENT, ring.usedBytes());
+        assertTrue(open.tryGrowWithinGrant(3 * ALIGNMENT));
+        assertFalse(open.tryGrowWithinGrant(4 * ALIGNMENT));
+        assertEquals(CAPACITY, ring.usedBytes());
+        var sealed = ring.sealOpen(open);
+        assertEquals(origin, sealed.reservedStart());
+        assertEquals(CAPACITY, sealed.blockStart());
+        assertEquals(ALIGNMENT, sealed.padding());
+        assertEquals(0, sealed.physical());
+        assertEquals(origin + CAPACITY, sealed.end());
+    }
+
+    @Test
+    void openGrantStopsAtPhysicalEndAndLogicalOverflow() throws Exception {
+        long origin = CAPACITY - ALIGNMENT;
+        var empty = new BlockRingRecovery.Scan(List.of(), -1);
+        var ring = BlockRingAllocator.recover(CAPACITY, ALIGNMENT, origin, origin, empty);
+        var lastPage = ring.reserveOpen(ALIGNMENT);
+        assertFalse(lastPage.tryGrowWithinGrant(2 * ALIGNMENT));
+        assertThrows(BlockRingAllocator.CapacityException.class, () -> ring.growOpen(lastPage, 2 * ALIGNMENT));
+        assertEquals(CAPACITY, ring.sealOpen(lastPage).end());
+        var wrapped = ring.reserveOpen(ALIGNMENT);
+        assertTrue(wrapped.tryGrowWithinGrant(3 * ALIGNMENT));
+        assertFalse(wrapped.tryGrowWithinGrant(4 * ALIGNMENT));
+        ring.fence();
+        assertThrows(IOException.class, () -> wrapped.tryGrowWithinGrant(3 * ALIGNMENT));
+
+        long nearMax = Long.MAX_VALUE - Long.MAX_VALUE % ALIGNMENT - ALIGNMENT;
+        var exhausted = BlockRingAllocator.recover(CAPACITY, ALIGNMENT, nearMax, nearMax, empty);
+        var tail = exhausted.reserveOpen(ALIGNMENT);
+        assertFalse(tail.tryGrowWithinGrant(2 * ALIGNMENT));
+        assertThrows(IOException.class, () -> exhausted.growOpen(tail, 2 * ALIGNMENT));
+        assertEquals(ALIGNMENT, exhausted.usedBytes());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void bankedOpenGrowthReplaysOnlyTheSealedExtent(boolean aio) throws Exception {
+        Path path = dir.resolve("banked-growth-" + aio);
+        try (var backend = backend(aio);
+             var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(path, backend, CAPACITY,
+                 3 * ALIGNMENT, TimeUnit.SECONDS.toNanos(30), 3, CAPACITY)) {
+            for (int i = 0; i < 3; i++) {
+                var submitted = wal.submitBatch(List.of(record(i, 3000)));
+                submitted.reserved().get(1, TimeUnit.SECONDS);
+                assertEquals((i + 1L) * ALIGNMENT, wal.usedBytes());
+                if (i == 2) submitted.durable().get(10, TimeUnit.SECONDS);
+            }
+            assertEquals(1, wal.blockStats().blocks());
+            assertEquals(3, wal.blockStats().groups());
+            var gauges = new java.util.HashMap<String, Long>();
+            wal.pipelineMetrics().forEachGauge((name, value) -> gauges.put(name, value.getAsLong()));
+            assertEquals(2L, gauges.get("WalOpenGrowthAttemptCount").longValue());
+            assertEquals(0L, gauges.get("WalLockedOpenGrowthCount").longValue());
+        }
+        assertReplayByFileSize(path, aio, CAPACITY + CoordinatedRingWalAdapter.BANKED_METADATA_BYTES,
+            List.of(0L, 1L, 2L));
+    }
+
+    @Test
     void batchRetirementWaitsForEachReaderBeforeReusingItsBlock() throws Exception {
         var allocator = new BlockRingAllocator(CAPACITY, ALIGNMENT);
         var first = allocator.reserve(ALIGNMENT);
@@ -2213,6 +2314,9 @@ class ParallelBlockWalCorrectnessTest {
                 try (var coordinator = new RingBlockCommitCoordinator(allocator, checkpoint, writer, io, start,
                     new BlockRingRecovery.Scan(List.of(), -1), ALIGNMENT, ALIGNMENT, 7, 8)) {
                     coordinator.appendGroups(List.of(List.of(record(0, 1)))).get(10, TimeUnit.SECONDS);
+                    // The backend starts counting after warm-up, but the writer gauges are cumulative.
+                    var baseline = new java.util.HashMap<String, Long>();
+                    writer.pipelineMetrics.forEachGauge((name, value) -> baseline.put(name, value.getAsLong()));
                     backend.gateBankWrites = true;
                     backend.countForces.set(true);
                     backend.failAtForce = fail ? 2 : 0;
@@ -2239,6 +2343,15 @@ class ParallelBlockWalCorrectnessTest {
                             backend.releaseSecondBank.countDown();
                             second.get(10, TimeUnit.SECONDS);
                             assertEquals(3, backend.forces.get());
+                            var counts = new java.util.HashMap<String, Long>();
+                            writer.pipelineMetrics.forEachGauge((name, value) -> counts.put(name, value.getAsLong()));
+                            assertEquals(1L, counts.get("WalDataOnlyForceCount") - baseline.get("WalDataOnlyForceCount"));
+                            assertEquals(1L, counts.get("WalSharedForceCount") - baseline.get("WalSharedForceCount"));
+                            assertEquals(1L, counts.get("WalCheckpointOnlyForceCount") - baseline.get("WalCheckpointOnlyForceCount"));
+                            assertEquals(2L, counts.get("WalWriteToForceStartCount") - baseline.get("WalWriteToForceStartCount"));
+                            var stats = coordinator.durabilityStats();
+                            assertEquals(stats.durabilityBarrierNanos() + counts.get("WalSharedForceNanos"),
+                                stats.durabilityDataForceNanos() + stats.durabilityCheckpointForceNanos());
                         }
                     } finally {
                         backend.releaseFirstBank.countDown();

@@ -68,6 +68,7 @@ final class BlockRingCheckpoint {
     // Allocated only on the first direct 4 KiB BANKED commit. All commits hold this
     // checkpoint's monitor and positional writes finish before the next reuse.
     private ByteBuffer bankBuffer;
+    private WalPipelineMetrics pipelineMetrics;
     private State current;
     private boolean windowAllocatorClaimed;
     private boolean fenced;
@@ -334,6 +335,10 @@ final class BlockRingCheckpoint {
         return current;
     }
 
+    boolean banked() {
+        return layout == Layout.BANKED;
+    }
+
     boolean windowed() {
         return layout == Layout.WINDOWED;
     }
@@ -358,13 +363,32 @@ final class BlockRingCheckpoint {
         void force() throws IOException;
     }
 
+    // Installed by the coordinator before it starts accepting writes. Startup and
+    // repair forces are not live append barriers.
+    synchronized void observeForces(WalPipelineMetrics metrics) {
+        pipelineMetrics = metrics;
+    }
+
+    private void forceCheckpoint() throws IOException {
+        if (pipelineMetrics == null) {
+            io.force();
+            return;
+        }
+        long start = System.nanoTime();
+        try {
+            io.force();
+        } finally {
+            pipelineMetrics.record(WalPipelineMetrics.Stage.CHECKPOINT_FORCE, System.nanoTime() - start);
+        }
+    }
+
     boolean canShareBarrier(WalIoBackend.Handle writer) {
         return layout == Layout.BANKED && io == writer;
     }
 
     /** Caller confirms every block and any wrap marker are forced in logical order. */
     synchronized State advanceTail(long tail, long lastGroup) throws IOException {
-        return advanceTail(tail, lastGroup, io::force);
+        return advanceTail(tail, lastGroup, this::forceCheckpoint);
     }
 
     synchronized State advanceTail(long tail, long lastGroup, Barrier barrier) throws IOException {
@@ -404,7 +428,7 @@ final class BlockRingCheckpoint {
     }
 
     private State commit(State candidate) throws IOException {
-        return commit(candidate, io::force);
+        return commit(candidate, this::forceCheckpoint);
     }
 
     private State commit(State candidate, Barrier barrier) throws IOException {
@@ -416,9 +440,9 @@ final class BlockRingCheckpoint {
                 ByteBuffer encoded = encodeSlot(candidate);
                 int first = (int) (candidate.generation() % 3);
                 writeSlot(encoded, first);
-                io.force();
+                forceCheckpoint();
                 writeSlot(encoded, (first + 1) % 3);
-                io.force();
+                forceCheckpoint();
             } else {
                 // Leave all three copies of the current generation intact until
                 // every slot in the other bank is written and one force succeeds.

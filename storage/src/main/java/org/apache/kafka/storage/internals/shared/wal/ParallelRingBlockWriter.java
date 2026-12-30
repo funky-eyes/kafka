@@ -50,9 +50,15 @@ final class ParallelRingBlockWriter implements AutoCloseable {
         private OpenSubmission(BlockRingAllocator.OpenAddress open) {
             this.open = open;
         }
+
+        boolean tryGrowWithinGrant(int length) throws IOException {
+            return open.tryGrowWithinGrant(length);
+        }
     }
     private record WrittenBlock(BlockRingAllocator.Address address,
-                                CompletableFuture<BlockRingAllocator.Address> result) { }
+                                CompletableFuture<BlockRingAllocator.Address> result, long writtenNanos) { }
+
+    final WalPipelineMetrics pipelineMetrics = new WalPipelineMetrics();
 
     private final Object lock = new Object();
     private final WalIoBackend.Handle io;
@@ -118,8 +124,8 @@ final class ParallelRingBlockWriter implements AutoCloseable {
      * The checkpoint caller may already have written a new tail for older,
      * independently forced data. This barrier also covers the detached data writes.
      */
-    void forceWrittenOrCheckpoint() throws IOException {
-        forceCohort(takeWrittenBlocks());
+    void forceWrittenOrCheckpoint(boolean includesCheckpoint) throws IOException {
+        forceCohort(takeWrittenBlocks(), includesCheckpoint);
     }
 
     private List<WrittenBlock> takeWrittenBlocks() {
@@ -272,7 +278,7 @@ final class ParallelRingBlockWriter implements AutoCloseable {
                 result.completeExceptionally(t);
                 return;
             }
-            enqueueForForce(new WrittenBlock(address, result));
+            enqueueForForce(new WrittenBlock(address, result, System.nanoTime()));
         } finally {
             worker.remove();
         }
@@ -314,7 +320,7 @@ final class ParallelRingBlockWriter implements AutoCloseable {
                 cohort = takeWrittenBlocks();
             }
             try {
-                forceCohort(cohort);
+                forceCohort(cohort, false);
             } catch (Throwable ignored) {
                 // The allocator is fenced and this cohort has failed. Drain any
                 // blocks whose writes were already running before that failure.
@@ -322,10 +328,20 @@ final class ParallelRingBlockWriter implements AutoCloseable {
         }
     }
 
-    private void forceCohort(List<WrittenBlock> cohort) throws IOException {
+    private void forceCohort(List<WrittenBlock> cohort, boolean includesCheckpoint) throws IOException {
         Throwable failure = null;
         try {
-            io.force();
+            WalPipelineMetrics.Stage stage = !includesCheckpoint ? WalPipelineMetrics.Stage.DATA_FORCE :
+                cohort.isEmpty() ? WalPipelineMetrics.Stage.CHECKPOINT_FORCE : WalPipelineMetrics.Stage.SHARED_FORCE;
+            long start = System.nanoTime();
+            try {
+                io.force();
+            } finally {
+                pipelineMetrics.record(stage, System.nanoTime() - start);
+                for (WrittenBlock block : cohort) {
+                    pipelineMetrics.record(WalPipelineMetrics.Stage.WRITE_TO_FORCE, start - block.writtenNanos());
+                }
+            }
             for (WrittenBlock block : cohort) allocator.dataForced(block.address());
         } catch (Throwable error) {
             allocator.fence();

@@ -63,6 +63,37 @@ class CoordinatedRingWalAdapterTest {
     }
 
     @Test
+    void firstReservationStartsTheBudgetEvenWhenTheAssemblerIsLate() {
+        long start = Long.MAX_VALUE - 100;
+        assertEquals(0L, CoordinatedRingWalAdapter.remainingLingerNanos(0, start, start, false));
+        assertEquals(0L, CoordinatedRingWalAdapter.remainingLingerNanos(100, start, start + 150, false));
+        assertEquals(750_000L, CoordinatedRingWalAdapter.remainingLingerNanos(1_000_000, start, start + 250_000, false));
+        assertEquals(10L, CoordinatedRingWalAdapter.remainingLingerNanos(50, start, start + 40, true));
+        assertEquals(50_000L, CoordinatedRingWalAdapter.remainingLingerNanos(1_000_000, start, start + 200_000, true));
+        assertEquals(0L, CoordinatedRingWalAdapter.remainingLingerNanos(1_000_000, start, start + 250_000, true));
+    }
+
+    @Test
+    void synchronousFollowerShortensAnExistingBlockWithoutPassingEarlierWrites() throws Exception {
+        try (var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("follower"),
+                 new FileChannelWalIoBackend(), 2L * BLOCK_BYTES, BLOCK_BYTES, LINGER_NANOS, 8, 2L * BLOCK_BYTES)) {
+            var first = wal.submitBatch(List.of(WalRecord.data(1, 2, 0, 1, 0, 0, new byte[1])));
+            first.reserved().get(1, TimeUnit.SECONDS);
+            assertThrows(TimeoutException.class, () -> first.durable().get(100, TimeUnit.MILLISECONDS));
+            try (var ignored = WalAppendContext.follower()) {
+                var next = wal.submitBatch(List.of(WalRecord.data(1, 2, 1, 1, 0, 0, new byte[1])));
+                var later = next.durable().get(5, TimeUnit.SECONDS).get(0);
+                assertTrue(first.durable().get(1, TimeUnit.SECONDS).get(0).offset() < later.offset());
+            }
+            assertEquals(1, wal.blockStats().blocks());
+            assertEquals(2, wal.blockStats().groups());
+            var ordinary = wal.submitBatch(List.of(WalRecord.data(1, 2, 0, 1, 1, 1, new byte[1])));
+            ordinary.reserved().get(1, TimeUnit.SECONDS);
+            assertThrows(TimeoutException.class, () -> ordinary.durable().get(100, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    @Test
     void completedBytesExcludeCommitMarkersAndPadding() throws Exception {
         try (var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("bytes"),
                  new FileChannelWalIoBackend(), BLOCK_BYTES, BLOCK_BYTES, LINGER_NANOS, 2, BLOCK_BYTES)) {

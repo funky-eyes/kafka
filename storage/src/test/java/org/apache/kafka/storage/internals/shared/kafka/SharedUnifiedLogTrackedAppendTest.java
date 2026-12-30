@@ -38,6 +38,7 @@ import org.apache.kafka.storage.internals.shared.metadata.SharedObjectRange;
 import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
 import org.apache.kafka.storage.internals.shared.wal.CoordinatedRingWalAdapter;
 import org.apache.kafka.storage.internals.shared.wal.ParallelWalTestInspector;
+import org.apache.kafka.storage.internals.shared.wal.WalAppendContext;
 import org.apache.kafka.storage.internals.shared.wal.WalCapacityExceededException;
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats;
 
@@ -150,6 +151,53 @@ class SharedUnifiedLogTrackedAppendTest {
     }
 
     @Test
+    void followerHintStillRequiresLocalDurabilityAndClearsOnTheFetcherThread() throws Exception {
+        var backend = new TrackedWalTestBackend(false, 0);
+        Uuid topicId = Uuid.randomUuid();
+        var partition = new SharedPartitionId(topicId.getMostSignificantBits(), topicId.getLeastSignificantBits(), 0);
+        MockTime time = new MockTime();
+        BrokerTopicStats stats = new BrokerTopicStats(false);
+        var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(tempDir.resolve("follower-wal"), backend,
+            65536L, 4096, TimeUnit.SECONDS.toNanos(30), 8, 8192L);
+        try (SharedStorageEngine engine = new SharedStorageEngine(wal)) {
+            var context = new UnifiedLogCreationContext(tempDir.resolve("follower-0").toFile(),
+                new LogConfig(new Properties()), 0L, 0L, time.scheduler, stats, time, 3600000,
+                new ProducerStateManagerConfig(3600000, false), 600000, new LogDirFailureChannel(10), true,
+                Optional.of(topicId), new ConcurrentHashMap<>(), false, LogOffsetsListener.NO_OP_OFFSETS_LISTENER);
+            SharedUnifiedLog log = (SharedUnifiedLog) new SharedUnifiedLogFactory(engine).create(context);
+            log.enableExperimentalAsyncAppend(partition, 8, 8192L);
+            var fetcher = Executors.newSingleThreadExecutor();
+            try {
+                backend.arm();
+                var append = fetcher.submit(() -> {
+                    var records = MemoryRecords.withRecords(0L, Compression.NONE, 3, new SimpleRecord(1L, new byte[24]));
+                    var result = log.appendAsFollower(records, 3);
+                    assertFalse(WalAppendContext.isFollower());
+                    return result;
+                });
+                // With an unshortened 30s budget this single group cannot reach the gate in time.
+                assertTrue(backend.forceEntered.await(5, TimeUnit.SECONDS));
+                assertFalse(append.isDone());
+                backend.forceRelease.countDown();
+                assertEquals(0L, append.get(10, TimeUnit.SECONDS).lastOffset());
+                assertEquals(0L, backend.checkpointForced.getCount());
+                var timing = new java.util.HashMap<String, Long>();
+                engine.walPipelineMetrics().forEachGauge((name, value) -> timing.put(name, value.getAsLong()));
+                assertEquals(1L, timing.get("WalFollowerDurableWaitCount").longValue());
+                assertEquals(1L, timing.get("WalFollowerAppendCount").longValue());
+                assertEquals(0L, timing.get("WalTrackedLeaderAppendCount").longValue());
+            } finally {
+                backend.forceRelease.countDown();
+                fetcher.shutdownNow();
+                fetcher.awaitTermination(10, TimeUnit.SECONDS);
+                log.close();
+            }
+        } finally {
+            stats.close();
+        }
+    }
+
+    @Test
     void asynchronousLeaderAppendReturnsBeforeForceButCompletesAfterDurability() throws Exception {
         var backend = new TrackedWalTestBackend(false, 0);
         Uuid topicId = Uuid.randomUuid();
@@ -177,6 +225,12 @@ class SharedUnifiedLogTrackedAppendTest {
                 assertTrue(backend.forceEntered.await(10, TimeUnit.SECONDS));
                 assertFalse(pending.isDone());
                 assertEquals(0L, log.logEndOffset());
+                var timing = new java.util.HashMap<String, Long>();
+                engine.walPipelineMetrics().forEachGauge((name, value) -> timing.put(name, value.getAsLong()));
+                assertEquals(1L, timing.get("WalTrackedLogLockWaitCount").longValue());
+                assertEquals(1L, timing.get("WalTrackedLeaderAppendCount").longValue());
+                assertEquals(1L, timing.get("WalGroupAdmittedCount").longValue());
+                assertEquals(0L, timing.get("WalTailToCallbackCount").longValue());
                 var requestBuffer = records.buffer().duplicate();
                 byte[] expected = new byte[requestBuffer.remaining()];
                 requestBuffer.duplicate().get(expected);
@@ -429,6 +483,19 @@ class SharedUnifiedLogTrackedAppendTest {
                 assertEquals(0L, first.get(10, TimeUnit.SECONDS).firstOffset());
                 assertEquals(1L, second.get(10, TimeUnit.SECONDS).firstOffset());
                 assertEquals(2L, log.logEndOffset());
+
+                // Replay the same producer sequence through the tracked entry point after the drain.
+                var duplicate = log.submitAsLeader(idempotentRecords(), 3, AppendOrigin.CLIENT,
+                    RequestLocal.noCaching(), VerificationGuard.SENTINEL, (short) 0);
+                assertEquals(1L, duplicate.confirmed().get(10, TimeUnit.SECONDS).firstOffset());
+                assertEquals(2L, log.logEndOffset());
+                var counts = new java.util.HashMap<String, Long>();
+                engine.walPipelineMetrics().forEachGauge((name, value) -> counts.put(name, value.getAsLong()));
+                assertEquals(1L, counts.get("WalSynchronousClientAppendCount").longValue());
+                assertEquals(2L, counts.get("WalTrackedClientAppendCount").longValue());
+                assertEquals(1L, counts.get("WalTrackedClientDuplicateCount").longValue());
+                assertEquals(1L, counts.get("WalTrackedWithoutReservationCount").longValue());
+                assertEquals(2L, counts.get("WalGroupAdmittedCount").longValue());
             } finally {
                 backend.forceRelease.countDown();
                 executor.shutdownNow();

@@ -54,6 +54,12 @@ public final class SharedStorageMetrics implements AutoCloseable {
         "WalLocalCacheMissCount",
         "WalLocalCacheEvictionCount",
         "WalLocalCacheBytes",
+        "WalConfirmedPreferredBytes",
+        "WalConfirmedFollowerBytes",
+        "WalConfirmedPreferredInsertedBytes",
+        "WalConfirmedFollowerInsertedBytes",
+        "WalConfirmedPreferredEvictedBytes",
+        "WalConfirmedFollowerEvictedBytes",
         "WalUploadBufferHitCount",
         "WalUploadWalBatchCount",
         "WalDurableAppendGroupCount",
@@ -103,6 +109,7 @@ public final class SharedStorageMetrics implements AutoCloseable {
         metricsGroup.newGauge("WalBlockGroupCount", () -> engine.walBlockStats().groups(), tags);
         metricsGroup.newGauge("WalBlockRecordBytes", () -> engine.walBlockStats().recordBytes(), tags);
         metricsGroup.newGauge("WalMaxGroupsPerBlock", () -> engine.walBlockStats().maxGroupsPerBlock(), tags);
+        engine.walPipelineMetrics().forEachGauge((name, value) -> metricsGroup.newGauge(name, value::getAsLong, tags));
         metricsGroup.newGauge("WalTrackedAppendCount", engine::trackedAppendCount, tags);
         metricsGroup.newGauge("WalNonBlockingRequestCount", engine::nonBlockingRequestCount, tags);
         metricsGroup.newGauge("WalEarlyAckAdmissionCount", engine::earlyAckAdmissionCount, tags);
@@ -110,6 +117,12 @@ public final class SharedStorageMetrics implements AutoCloseable {
         metricsGroup.newGauge("WalLocalCacheMissCount", engine::localCacheMissCount, tags);
         metricsGroup.newGauge("WalLocalCacheEvictionCount", engine::localCacheEvictionCount, tags);
         metricsGroup.newGauge("WalLocalCacheBytes", engine::localCacheBytes, tags);
+        metricsGroup.newGauge("WalConfirmedPreferredBytes", () -> engine.confirmedResidentBytes(false), tags);
+        metricsGroup.newGauge("WalConfirmedFollowerBytes", () -> engine.confirmedResidentBytes(true), tags);
+        metricsGroup.newGauge("WalConfirmedPreferredInsertedBytes", () -> engine.confirmedInsertedBytes(false), tags);
+        metricsGroup.newGauge("WalConfirmedFollowerInsertedBytes", () -> engine.confirmedInsertedBytes(true), tags);
+        metricsGroup.newGauge("WalConfirmedPreferredEvictedBytes", () -> engine.confirmedEvictedBytes(false), tags);
+        metricsGroup.newGauge("WalConfirmedFollowerEvictedBytes", () -> engine.confirmedEvictedBytes(true), tags);
         metricsGroup.newGauge("WalUploadBufferHitCount", engine::uploadBufferHitCount, tags);
         metricsGroup.newGauge("WalUploadWalBatchCount", engine::uploadWalBatchCount, tags);
         metricsGroup.newGauge(
@@ -288,6 +301,7 @@ public final class SharedStorageMetrics implements AutoCloseable {
     public void close() {
         remoteControlPlaneReady.set(false);
         uploadScheduler.set(null);
+        engine.walPipelineMetrics().forEachGauge((name, value) -> metricsGroup.removeMetric(name, tags));
         METRIC_NAMES.forEach(name -> metricsGroup.removeMetric(name, tags));
     }
 }

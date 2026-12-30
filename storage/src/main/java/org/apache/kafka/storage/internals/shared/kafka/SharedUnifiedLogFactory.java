@@ -181,6 +181,7 @@ public final class SharedUnifiedLogFactory implements UnifiedLogFactory {
             false,
             context.logOffsetsListener()
         );
+        log.attachPipelineMetrics(storage.walPipelineMetrics());
         if (experimentalAsyncAppend) log.enableExperimentalAsyncAppend(sharedPartition, asyncMaxGroups, asyncMaxBytes,
             storage::recordNonBlockingRequest, storage::recordEarlyAckAdmission);
         // UnifiedLog may normalize its start in its constructor. Observe the
