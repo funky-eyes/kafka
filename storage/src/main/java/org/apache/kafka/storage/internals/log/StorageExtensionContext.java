@@ -17,6 +17,7 @@
 package org.apache.kafka.storage.internals.log;
 
 import org.apache.kafka.common.utils.Time;
+import org.apache.kafka.storage.internals.shared.kafka.SharedStorageConfiguration;
 
 import java.io.File;
 import java.util.Collections;
@@ -25,7 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** Immutable broker context exposed to a storage extension during startup. */
+/** Immutable startup snapshot shared by the extension and the broker's storage hooks. */
 public record StorageExtensionContext(
     Map<String, ?> originals,
     List<File> liveLogDirs,
@@ -37,7 +38,10 @@ public record StorageExtensionContext(
         Objects.requireNonNull(liveLogDirs, "liveLogDirs");
         Objects.requireNonNull(time, "time");
         // Kafka originals may legally contain nullable values. Map.copyOf would reject them.
-        originals = Collections.unmodifiableMap(new LinkedHashMap<>(originals));
+        Map<String, Object> snapshot = new LinkedHashMap<>(originals);
+        // The broker's shared append hooks read this snapshot directly, without the plugin parser.
+        snapshot.putAll(SharedStorageConfiguration.brokerWalPipelineSettings(snapshot));
+        originals = Collections.unmodifiableMap(snapshot);
         liveLogDirs = List.copyOf(liveLogDirs);
         if (liveLogDirs.isEmpty()) {
             throw new IllegalArgumentException("liveLogDirs must not be empty");

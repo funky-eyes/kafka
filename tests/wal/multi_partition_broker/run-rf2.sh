@@ -79,8 +79,7 @@ storage.extension.class=org.apache.kafka.storage.internals.shared.kafka.SharedSt
 shared.storage.legacy.selectors.enabled=true
 shared.storage.topics=parallel-wal-multi
 shared.storage.wal.engine=parallel-block
-shared.storage.wal.async.partition.append=true
-shared.storage.wal.experimental.early.acks.one=true
+# Intentionally omit both pipeline flags. The held force must not block the default RF2 ACK.
 shared.storage.wal.io.backend=$backend
 shared.storage.wal.capacity.bytes=16777216
 shared.storage.wal.dir=$probe_dir/wal-$node

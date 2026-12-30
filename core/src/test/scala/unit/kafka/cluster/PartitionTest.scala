@@ -43,7 +43,7 @@ import org.mockito.invocation.InvocationOnMock
 import java.lang.{Long => JLong}
 import java.nio.ByteBuffer
 import java.util.Optional
-import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, Semaphore}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, Semaphore}
 import kafka.server.share.DelayedShareFetch
 import org.apache.kafka.clients.ClientResponse
 import org.apache.kafka.common.compress.Compression
@@ -53,7 +53,7 @@ import org.apache.kafka.common.replica.ClientMetadata
 import org.apache.kafka.common.replica.ClientMetadata.DefaultClientMetadata
 import org.apache.kafka.common.security.auth.{KafkaPrincipal, SecurityProtocol}
 import org.apache.kafka.coordinator.transaction.TransactionLogConfig
-import org.apache.kafka.server.common.{ControllerRequestCompletionHandler, NodeToControllerChannelManager, RequestLocal}
+import org.apache.kafka.server.common.{ControllerRequestCompletionHandler, NodeToControllerChannelManager, RequestLocal, TransactionVersion}
 import org.apache.kafka.server.metrics.KafkaYammerMetrics
 import org.apache.kafka.server.partition.{AlterPartitionListener, OngoingReassignmentState, PartitionListener, PendingShrinkIsr, SimpleAssignmentState}
 import org.apache.kafka.server.purgatory.{DelayedDeleteRecords, DelayedOperationPurgatory, DelayedProduce, TopicPartitionOperationKey}
@@ -63,6 +63,7 @@ import org.apache.kafka.server.util.{KafkaScheduler, MockTime}
 import org.apache.kafka.storage.internals.checkpoint.OffsetCheckpoints
 import org.apache.kafka.storage.internals.epoch.LeaderEpochFileCache
 import org.apache.kafka.storage.internals.log.{AppendOrigin, CleanerConfig, EpochEntry, LocalLog, LogAppendInfo, LogConfig, LogDirFailureChannel, LogLoader, LogOffsetMetadata, LogOffsetsListener, LogReadInfo, LogSegments, LogStartOffsetIncrementReason, ProducerStateManager, ProducerStateManagerConfig, UnifiedLog, VerificationGuard}
+import org.apache.kafka.storage.internals.shared.kafka.SharedUnifiedLog
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
@@ -164,6 +165,45 @@ object PartitionTest {
 
 class PartitionTest extends AbstractPartitionTest {
   import PartitionTest._
+
+  @ParameterizedTest
+  @ValueSource(ints = Array(1, 2, 3))
+  def testSharedWalAcksOneCanCompleteOnAdmissionAtAnyReplicationFactor(replicationFactor: Int): Unit = {
+    val leaderEpoch = 5
+    val partition = setupPartitionWithMocks(leaderEpoch, isLeader = true)
+    val replicas = (brokerId until brokerId + replicationFactor).map(Int.box).asJava
+    partition.assignmentState = new SimpleAssignmentState(replicas)
+    val originalLog = partition.log
+    val originalState = partition.partitionState
+    val shared = mock(classOf[SharedUnifiedLog])
+    partition.log = Some(shared)
+    try {
+      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord(Array[Byte](1)))
+      val info = mock(classOf[LogAppendInfo])
+      val admitted = new CompletableFuture[LogAppendInfo]()
+      val confirmed = new CompletableFuture[LogAppendInfo]()
+      val origin = AppendOrigin.CLIENT
+      val requestLocal = RequestLocal.noCaching
+      val guard = VerificationGuard.SENTINEL
+      val transactionVersion = TransactionVersion.TV_UNKNOWN
+      when(shared.allowsExperimentalAsyncAppend(records)).thenReturn(true)
+      when(shared.config).thenReturn(originalLog.get.config)
+      when(shared.submitAsLeader(records, leaderEpoch, origin, requestLocal, guard, transactionVersion))
+        .thenReturn(new SharedUnifiedLog.SubmittedAppend(admitted, confirmed))
+
+      val pending = partition.tryAppendRecordsToLeaderAsync(records, origin, 1, requestLocal, guard,
+        transactionVersion, earlyAck = true).get
+      assertFalse(pending.completion.isDone)
+      admitted.complete(info)
+      assertSame(info, pending.completion.join())
+      assertSame(confirmed, pending.confirmation.get)
+      assertFalse(confirmed.isDone)
+      verify(shared).recordEarlyAckAdmission()
+    } finally {
+      partition.log = originalLog
+      partition.partitionState = originalState
+    }
+  }
 
   @Test
   def testLastFetchedOffsetValidation(): Unit = {

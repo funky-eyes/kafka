@@ -20,6 +20,7 @@ import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.storage.internals.log.LogConfig;
 import org.apache.kafka.storage.internals.log.StorageExtensionContext;
+import org.apache.kafka.storage.internals.log.StorageExtensionLoader;
 import org.apache.kafka.test.TestUtils;
 
 import org.junit.jupiter.api.Test;
@@ -32,6 +33,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -102,15 +104,90 @@ class SharedStorageConfigurationTest {
     }
 
     @Test
-    void earlyAckRequiresExplicitAsyncPipeline() {
+    void earlyAckRequiresAnEnabledAsyncPipeline() {
         File logDir = TestUtils.tempDirectory();
         assertThrows(IllegalArgumentException.class, () -> SharedStorageConfiguration.from(context(Map.of(
             SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG, true), logDir)));
+        assertThrows(IllegalArgumentException.class, () -> SharedStorageConfiguration.from(context(Map.of(
+            SharedStorageConfiguration.WAL_ENGINE_CONFIG, "parallel-block",
+            SharedStorageConfiguration.WAL_ASYNC_PARTITION_APPEND_CONFIG, false,
+            SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG, true), logDir)));
+        assertThrows(IllegalArgumentException.class, () -> SharedStorageConfiguration.from(context(Map.of(
+            SharedStorageConfiguration.WAL_ENGINE_CONFIG, "parallel-block",
+            SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG, "yes"), logDir)));
         var config = SharedStorageConfiguration.from(context(Map.of(
             SharedStorageConfiguration.WAL_ENGINE_CONFIG, "parallel-block",
             SharedStorageConfiguration.WAL_ASYNC_PARTITION_APPEND_CONFIG, true,
             SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG, true), logDir));
         assertTrue(config.walEarlyAck());
+    }
+
+    @Test
+    void parallelBlockDefaultsApplyEvenWhenTheExtensionParsesSettingsDirectly() {
+        var config = SharedStorageConfiguration.from(context(
+            Map.of(SharedStorageConfiguration.WAL_ENGINE_CONFIG, "parallel-block"), TestUtils.tempDirectory()));
+        assertTrue(config.walAsyncPartitionAppend());
+        assertTrue(config.walEarlyAck());
+        assertFalse(config.legacySelectorsEnabled());
+    }
+
+    @Test
+    void brokerSnapshotAndSharedLogUseTheSamePipelineSettings() {
+        File logDir = TestUtils.tempDirectory();
+        var originals = new HashMap<String, Object>();
+        originals.put(StorageExtensionLoader.STORAGE_EXTENSION_CLASS_CONFIG, SharedStorageExtension.class);
+        originals.put(SharedStorageConfiguration.WAL_ENGINE_CONFIG, " PARALLEL-BLOCK ");
+        originals.put("nullable", null);
+        var defaults = context(originals, logDir);
+        assertPipeline(defaults, true, true);
+        assertFalse(originals.containsKey(SharedStorageConfiguration.WAL_ASYNC_PARTITION_APPEND_CONFIG));
+        assertFalse(originals.containsKey(SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG));
+        assertTrue(defaults.originals().containsKey("nullable"));
+        assertNull(defaults.originals().get("nullable"));
+        assertThrows(UnsupportedOperationException.class, () -> defaults.originals().clear());
+
+        originals.put(StorageExtensionLoader.STORAGE_EXTENSION_CLASS_CONFIG, SharedStorageExtension.class.getName());
+        originals.put(SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG, " FALSE ");
+        assertPipeline(context(originals, logDir), true, false);
+        originals.put(SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG, true);
+        assertPipeline(context(originals, logDir), true, true);
+        originals.put(SharedStorageConfiguration.WAL_ASYNC_PARTITION_APPEND_CONFIG, false);
+        assertThrows(IllegalArgumentException.class, () -> SharedStorageConfiguration.from(context(originals, logDir)));
+        originals.remove(SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG);
+        assertPipeline(context(originals, logDir), false, false);
+        originals.put(SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG, false);
+        assertPipeline(context(originals, logDir), false, false);
+        assertPipeline(defaults, true, true);
+    }
+
+    @Test
+    void leavesLegacyEnginesAndOtherBrokerContextsUntouched() {
+        File logDir = TestUtils.tempDirectory();
+        for (String engine : List.of("ring", "rotating-file")) {
+            var input = Map.of(StorageExtensionLoader.STORAGE_EXTENSION_CLASS_CONFIG, SharedStorageExtension.class.getName(),
+                SharedStorageConfiguration.WAL_ENGINE_CONFIG, engine);
+            var startup = context(input, logDir);
+            assertEquals(input, startup.originals());
+            var config = SharedStorageConfiguration.from(startup);
+            assertFalse(config.walAsyncPartitionAppend());
+            assertFalse(config.walEarlyAck());
+        }
+        var noExtension = Map.of(SharedStorageConfiguration.WAL_ENGINE_CONFIG, "parallel-block");
+        assertEquals(noExtension, context(noExtension, logDir).originals());
+        var otherExtension = Map.of(StorageExtensionLoader.STORAGE_EXTENSION_CLASS_CONFIG, "example.OtherStorage",
+            SharedStorageConfiguration.WAL_ENGINE_CONFIG, "parallel-block");
+        assertEquals(otherExtension, context(otherExtension, logDir).originals());
+    }
+
+    private static void assertPipeline(StorageExtensionContext context, boolean async, boolean early) {
+        // ReplicaManager checks the snapshot directly, before invoking either shared append path.
+        assertEquals(async, Boolean.parseBoolean(String.valueOf(
+            context.originals().get(SharedStorageConfiguration.WAL_ASYNC_PARTITION_APPEND_CONFIG))));
+        assertEquals(early, Boolean.parseBoolean(String.valueOf(
+            context.originals().get(SharedStorageConfiguration.WAL_EARLY_ACK_CONFIG))));
+        var config = SharedStorageConfiguration.from(context);
+        assertEquals(async, config.walAsyncPartitionAppend());
+        assertEquals(early, config.walEarlyAck());
     }
 
     @Test

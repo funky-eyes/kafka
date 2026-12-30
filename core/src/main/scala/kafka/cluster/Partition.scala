@@ -1290,7 +1290,7 @@ class Partition(val topicPartition: TopicPartition,
                                     earlyAck: Boolean): Option[Partition.PendingLeaderAppend] = {
     inReadLock(leaderIsrUpdateLock, () => {
       val replicationFactor = assignmentState.replicationFactor
-      if ((!earlyAck && replicationFactor != 1) || (earlyAck && (replicationFactor < 1 || replicationFactor > 2)) ||
+      if ((!earlyAck && replicationFactor != 1) ||
         requiredAcks != 1 || origin != AppendOrigin.CLIENT ||
         verificationGuard != VerificationGuard.SENTINEL) {
         None

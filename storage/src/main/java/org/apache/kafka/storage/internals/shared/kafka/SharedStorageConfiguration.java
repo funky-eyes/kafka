@@ -19,6 +19,7 @@ package org.apache.kafka.storage.internals.shared.kafka;
 import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.storage.internals.log.LogConfig;
 import org.apache.kafka.storage.internals.log.StorageExtensionContext;
+import org.apache.kafka.storage.internals.log.StorageExtensionLoader;
 
 import java.io.File;
 import java.nio.file.Path;
@@ -26,6 +27,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -62,6 +64,9 @@ public final class SharedStorageConfiguration {
     public static final long DEFAULT_WAL_SEGMENT_BYTES = 64L * 1024 * 1024;
     public static final int DEFAULT_WAL_ADMISSION_MAX_GROUPS = 4096;
     public static final long DEFAULT_WAL_ADMISSION_MAX_BYTES = 256L * 1024 * 1024;
+    // Only parallel-block supports a physical reservation before durability.
+    public static final boolean DEFAULT_WAL_ASYNC_PARTITION_APPEND = true;
+    public static final boolean DEFAULT_WAL_EARLY_ACK = true;
     public static final long DEFAULT_WAL_BLOCK_LINGER_MS = 1L;
     public static final long DEFAULT_OBJECT_TARGET_BYTES = 32L * 1024 * 1024;
     public static final int DEFAULT_READ_INDEX_CACHE_ENTRIES = 1_024;
@@ -165,17 +170,12 @@ public final class SharedStorageConfiguration {
             DEFAULT_WAL_ADMISSION_MAX_BYTES,
             WAL_ADMISSION_MAX_BYTES_CONFIG
         );
-        boolean walAsyncPartitionAppend = booleanValue(
-            context.originals().get(WAL_ASYNC_PARTITION_APPEND_CONFIG), WAL_ASYNC_PARTITION_APPEND_CONFIG);
-        boolean walEarlyAck = earlyAckEnabled(context, walAsyncPartitionAppend);
+        boolean walAsyncPartitionAppend = asyncPartitionAppendEnabled(context.originals(), walEngine);
+        boolean walEarlyAck = earlyAckEnabled(context.originals(), walAsyncPartitionAppend);
         long walBlockLingerMs = nonNegativeLong(context.originals().get(WAL_BLOCK_LINGER_MS_CONFIG),
             DEFAULT_WAL_BLOCK_LINGER_MS, WAL_BLOCK_LINGER_MS_CONFIG);
         if (walBlockLingerMs > 1_000L) {
             throw new IllegalArgumentException(WAL_BLOCK_LINGER_MS_CONFIG + " must not exceed 1000");
-        }
-        if (walAsyncPartitionAppend && walEngine != WalEngine.PARALLEL_BLOCK) {
-            throw new IllegalArgumentException(WAL_ASYNC_PARTITION_APPEND_CONFIG + " requires " +
-                WAL_ENGINE_CONFIG + "=parallel-block");
         }
         if (walEngine == WalEngine.ROTATING_FILE && walSegmentBytes > walCapacityBytes) {
             throw new IllegalArgumentException(
@@ -478,8 +478,42 @@ public final class SharedStorageConfiguration {
         }
     }
 
-    private static boolean earlyAckEnabled(StorageExtensionContext context, boolean asyncPartitionAppend) {
-        boolean enabled = booleanValue(context.originals().get(WAL_EARLY_ACK_CONFIG), WAL_EARLY_ACK_CONFIG);
+    /**
+     * Resolve both flags once for the broker's single- and multi-partition append paths.
+     * Leave brokers without a shared extension, unrelated plugins and legacy engines untouched.
+     * The optional S3 module cannot be a compile-time dependency of storage.
+     */
+    public static Map<String, Boolean> brokerWalPipelineSettings(Map<String, ?> originals) {
+        Object extension = originals.get(StorageExtensionLoader.STORAGE_EXTENSION_CLASS_CONFIG);
+        if (extension == null) return Map.of();
+        String name = extension instanceof Class<?> type ? type.getName() : extension.toString().trim();
+        if (!SharedStorageExtension.class.getName().equals(name) &&
+            !"org.apache.kafka.storage.internals.shared.s3.S3SharedStorageExtension".equals(name)) {
+            return Map.of();
+        }
+        WalEngine engine = WalEngine.parse(originals.get(WAL_ENGINE_CONFIG));
+        if (engine != WalEngine.PARALLEL_BLOCK) return Map.of();
+        boolean async = asyncPartitionAppendEnabled(originals, engine);
+        return Map.of(WAL_ASYNC_PARTITION_APPEND_CONFIG, async, WAL_EARLY_ACK_CONFIG, earlyAckEnabled(originals, async));
+    }
+
+    private static boolean asyncPartitionAppendEnabled(Map<String, ?> originals, WalEngine engine) {
+        Object value = originals.get(WAL_ASYNC_PARTITION_APPEND_CONFIG);
+        boolean enabled = value == null
+            ? engine == WalEngine.PARALLEL_BLOCK && DEFAULT_WAL_ASYNC_PARTITION_APPEND
+            : booleanValue(value, WAL_ASYNC_PARTITION_APPEND_CONFIG);
+        if (enabled && engine != WalEngine.PARALLEL_BLOCK) {
+            throw new IllegalArgumentException(WAL_ASYNC_PARTITION_APPEND_CONFIG + " requires " +
+                WAL_ENGINE_CONFIG + "=parallel-block");
+        }
+        return enabled;
+    }
+
+    private static boolean earlyAckEnabled(Map<String, ?> originals, boolean asyncPartitionAppend) {
+        Object value = originals.get(WAL_EARLY_ACK_CONFIG);
+        boolean enabled = value == null
+            ? asyncPartitionAppend && DEFAULT_WAL_EARLY_ACK
+            : booleanValue(value, WAL_EARLY_ACK_CONFIG);
         if (enabled && !asyncPartitionAppend) {
             throw new IllegalArgumentException(WAL_EARLY_ACK_CONFIG + " requires " + WAL_ASYNC_PARTITION_APPEND_CONFIG);
         }
