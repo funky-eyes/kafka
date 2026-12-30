@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Experimental block-level coordinator for the opt-in SharedWal implementation. */
 final class RingBlockCommitCoordinator implements AutoCloseable {
     private static final int MAX_RECLAIM_BLOCKS = 64;
+    private static final int MAX_RECLAIM_READ_BYTES = 1024 * 1024;
     private static final class Pending {
         final BlockRingAllocator.Address address;
         final long lastId;
@@ -113,6 +114,9 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
     private boolean scheduled;
     private boolean rebasing;
     private boolean reclaiming;
+    // Only one reclaim runs at a time. Its remote coverage checks consume all borrowed
+    // slices before the next block is read. Readers and external policies never borrow.
+    private ByteBuffer reclaimReadBuffer;
     private boolean headCheckpointQueued;
     // A negative coverage result is only a hint to defer another disk read.
     // Actual reclamation always rereads and validates the complete block.
@@ -197,7 +201,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
 
     private Prepared prepare(List<List<WalRecord>> input) {
         if (input == null || input.isEmpty()) throw new IllegalArgumentException("Empty block");
-        List<List<WalRecord>> groups = new ArrayList<>();
+        List<List<WalRecord>> groups = new ArrayList<>(input.size());
         long bytes = AlignedWalBlockCodec.HEADER_BYTES;
         for (List<WalRecord> group : input) {
             var records = List.copyOf(group);
@@ -281,16 +285,21 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
             } catch (IOException e) {
                 return CompletableFuture.failedFuture(e);
             }
-            long after = Math.addExact(nextGroup, groups.size());
-            List<AlignedWalBlockCodec.Group> encoded = new ArrayList<>();
-            long id = nextGroup;
-            for (var records : groups) encoded.add(new AlignedWalBlockCodec.Group(id++, records));
+            // Reserve IDs in submission order. prepare() already owns and validates the group
+            // lists, so the writer can build the codec views without holding the admission path.
+            long firstGroup = nextGroup;
+            long after = Math.addExact(firstGroup, groups.size());
             AtomicReference<List<List<WalAppendResult>>> locations =
                     new AtomicReference<>();
             final ParallelRingBlockWriter.Submission submission;
             try {
                 java.util.function.LongFunction<ByteBuffer> encoder = offset -> {
-                    var block = AlignedWalBlockCodec.encodeWithLocations(offset, high, low, alignment, encoded);
+                    List<AlignedWalBlockCodec.Group> encoded = new ArrayList<>(groups.size());
+                    long id = firstGroup;
+                    for (var records : groups) encoded.add(new AlignedWalBlockCodec.Group(id++, records));
+                    var block = writer.preferredWriteAlignment() == alignment
+                            ? AlignedWalBlockCodec.encodeForWrite(offset, high, low, alignment, encoded)
+                            : AlignedWalBlockCodec.encodeWithLocations(offset, high, low, alignment, encoded);
                     locations.set(block.groups());
                     return block.bytes();
                 };
@@ -498,8 +507,22 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
     }
 
     private ByteBuffer readBlockBytes(BlockRingAllocator.Address address) throws IOException {
+        return readBlockBytes(address, false);
+    }
+
+    private ByteBuffer readBlockBytes(BlockRingAllocator.Address address, boolean remoteReclaim) throws IOException {
         int length = Math.toIntExact(address.end() - address.blockStart());
-        ByteBuffer data = ByteBuffer.allocate(length);
+        ByteBuffer data;
+        if (remoteReclaim && alignment == 4096 && reader.preferredReadAlignment() == alignment &&
+                length <= Math.min(maxBlock, MAX_RECLAIM_READ_BYTES)) {
+            if (reclaimReadBuffer == null) {
+                int capacity = Math.min(maxBlock, MAX_RECLAIM_READ_BYTES);
+                reclaimReadBuffer = ByteBuffer.allocateDirect(capacity + alignment - 1).alignedSlice(alignment);
+            }
+            data = reclaimReadBuffer.clear().limit(length);
+        } else {
+            data = ByteBuffer.allocate(length);
+        }
         long offset = Math.addExact(dataStart, address.physical());
         while (data.hasRemaining()) {
             int read = reader.read(data, offset + data.position());
@@ -547,7 +570,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
      * Reclaim complete oldest blocks only after policy approval, reader drainage and head force.
      */
     long reclaim(WalReclaimPolicy policy, long desiredBytes) throws IOException {
-        return reclaim(policy, desiredBytes, (head, step) -> step.commit());
+        return reclaim(policy, desiredBytes, false, (head, records, step) -> step.commit());
     }
 
     @FunctionalInterface
@@ -557,10 +580,11 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
 
     @FunctionalInterface
     interface ReclaimCommitter {
-        long commit(long retiredBefore, ReclaimStep step) throws IOException;
+        long commit(long retiredBefore, PartitionWalIndex.ReclaimedRecords records, ReclaimStep step) throws IOException;
     }
 
-    long reclaim(WalReclaimPolicy policy, long desiredBytes, ReclaimCommitter committer) throws IOException {
+    long reclaim(WalReclaimPolicy policy, long desiredBytes, boolean collectRecords,
+                 ReclaimCommitter committer) throws IOException {
         Objects.requireNonNull(policy, "policy");
         if (desiredBytes <= 0) throw new IllegalArgumentException("Invalid desired bytes");
         if (replaying.get()) throw new IOException("Cannot reclaim from replay callback");
@@ -573,7 +597,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         try {
             long released = 0;
             while (released < desiredBytes) {
-                long count = reclaimBatch(policy, desiredBytes - released, committer);
+                long count = reclaimBatch(policy, desiredBytes - released, collectRecords, committer);
                 if (count == 0) break;
                 released = Math.addExact(released, count);
             }
@@ -614,13 +638,14 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         return new ReclaimSnapshot(candidates, pins);
     }
 
-    private ApprovedPrefix approveReclaimPrefix(List<Committed> candidates, WalReclaimPolicy policy) throws IOException {
+    private ApprovedPrefix approveReclaimPrefix(List<Committed> candidates, WalReclaimPolicy policy,
+                                                PartitionWalIndex.ReclaimedRecords records) throws IOException {
         List<Committed> approved = new ArrayList<>();
         long lastId = -1;
         for (Committed block : candidates) {
             if (policy instanceof RemoteCoverageWalReclaimPolicy remote && reclaimBlocker != null &&
                 reclaimBlocker.block() == block && !remote.matches(reclaimBlocker.identity())) break;
-            ByteBuffer blockBytes = readBlockBytes(block.address());
+            ByteBuffer blockBytes = readBlockBytes(block.address(), policy instanceof RemoteCoverageWalReclaimPolicy);
             var decoded = policy instanceof RemoteCoverageWalReclaimPolicy
                 ? AlignedWalBlockCodec.decodeForRemoteReclaim(blockBytes, block.address().blockStart(), high, low, alignment)
                 : AlignedWalBlockCodec.decode(blockBytes, block.address().blockStart(), high, low, alignment);
@@ -635,6 +660,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                 if (!covered) break;
             }
             if (!covered) break;
+            if (records != null) records.collectReclaimed(decoded);
             if (reclaimBlocker != null && reclaimBlocker.block() == block) reclaimBlocker = null;
             approved.add(block);
             lastId = decoded.groups().get(decoded.groups().size() - 1).id();
@@ -669,11 +695,13 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         }
     }
 
-    private long reclaimBatch(WalReclaimPolicy policy, long desiredBytes, ReclaimCommitter committer) throws IOException {
+    private long reclaimBatch(WalReclaimPolicy policy, long desiredBytes, boolean collectRecords,
+                              ReclaimCommitter committer) throws IOException {
+        var records = collectRecords ? new PartitionWalIndex.ReclaimedRecords() : null;
         ReclaimSnapshot snapshot = pinReclaimCandidates(desiredBytes);
         ApprovedPrefix approved;
         try {
-            approved = approveReclaimPrefix(snapshot.blocks(), policy);
+            approved = approveReclaimPrefix(snapshot.blocks(), policy, records);
         } finally {
             for (var pin : snapshot.pins()) pin.close();
         }
@@ -681,7 +709,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         // This reclaim owns the physical prefix. A new reader can still pin it
         // until retirement begins and is covered by the usual drain below.
         long retiredBefore = approved.blocks().get(approved.blocks().size() - 1).address().end();
-        return committer.commit(retiredBefore, () -> commitReclaim(approved));
+        return committer.commit(retiredBefore, records, () -> commitReclaim(approved));
     }
 
     private long commitReclaim(ApprovedPrefix approved) throws IOException {

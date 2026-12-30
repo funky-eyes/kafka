@@ -76,6 +76,10 @@ final class SharedAppendScope implements AutoCloseable {
     }
 
     void bindWalReservation(CompletableFuture<Void> reservation) {
+        if (reservation.isDone() && !reservation.isCompletedExceptionally()) {
+            walReserved.complete(null);
+            return;
+        }
         reservation.whenComplete((ignored, failure) -> {
             if (failure == null) walReserved.complete(null);
             else walReserved.completeExceptionally(failure);

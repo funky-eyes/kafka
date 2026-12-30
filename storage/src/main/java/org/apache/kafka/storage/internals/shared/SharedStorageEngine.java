@@ -280,10 +280,15 @@ public final class SharedStorageEngine implements AutoCloseable {
                 CompletableFuture<List<WalAppendResult>> completion = wal.appendBatch(immutableRecords);
                 submission = new SharedWal.AppendSubmission(completion.thenApply(ignored -> null), completion);
             }
-            submission.reserved().whenComplete((ignored, failure) -> {
-                if (failure == null) reserved.complete(null);
-                else reserved.completeExceptionally(failure);
-            });
+            CompletableFuture<Void> admission = submission.reserved();
+            if (admission.isDone() && !admission.isCompletedExceptionally()) {
+                reserved.complete(null);
+            } else {
+                admission.whenComplete((ignored, failure) -> {
+                    if (failure == null) reserved.complete(null);
+                    else reserved.completeExceptionally(failure);
+                });
+            }
             return submission.durable().thenApply(results -> {
                 List<WalLocation> published = walIndex.applyDataGroup(immutableRecords, List.copyOf(results));
                 liveWalDurability.dataGroupCompleted(partition, published);
@@ -1235,7 +1240,10 @@ public final class SharedStorageEngine implements AutoCloseable {
             checkpointCommittedRemoteObjects();
             var policy = RemoteCoverageWalReclaimPolicy.fromCheckpoint(remoteCheckpoint.snapshot());
             if (wal instanceof CoordinatedRingWalAdapter ring) {
-                return ring.reclaimWithIndexUpdate(policy, walMaintenanceLock, this::removeReclaimedLocalBatches);
+                return ring.reclaimWithIndexUpdate(policy, walMaintenanceLock, walIndex, retiredBefore -> {
+                    clearLocalCache();
+                    confirmedBatches.retireBefore(retiredBefore);
+                });
             }
             synchronized (walMaintenanceLock) {
                 long reclaimed = wal.reclaim(policy);

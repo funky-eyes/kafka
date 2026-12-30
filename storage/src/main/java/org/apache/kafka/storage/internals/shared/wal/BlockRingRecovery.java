@@ -29,8 +29,9 @@ final class BlockRingRecovery {
     private static final int PADDING_VERSION = 1;
     private static final int CRC_OFFSET = 48;
 
-    record RecoveredBlock(long reservedStart, long blockStart, long end,
-                          List<AlignedWalBlockCodec.DecodedGroup> groups) { }
+    // Retain only the verified logical extent and group boundary. The allocator needs
+    // these after the entire prefix has passed validation, never the decoded payloads.
+    record RecoveredBlock(long reservedStart, long blockStart, long end, long lastGroup) { }
     record Scan(List<RecoveredBlock> blocks, long lastGroup) { }
 
     sealed interface WindowItem permits WindowCandidate, WindowUnclassified { }
@@ -139,8 +140,8 @@ final class BlockRingRecovery {
         List<RecoveredBlock> blocks = new ArrayList<>();
         Reader reader = new Reader(io, dataStart, capacity, alignment, high, low);
         while (cursor < tail) {
-            RecoveredBlock block = reader.read(cursor, tail);
-            previous = lastGroup(block, previous);
+            RecoveredBlock block = reader.read(cursor, tail, previous);
+            previous = block.lastGroup();
             blocks.add(block);
             cursor = block.end();
         }
@@ -247,7 +248,7 @@ final class BlockRingRecovery {
             throw new IOException("Invalid committed ring checkpoint");
     }
 
-    private static long lastGroup(RecoveredBlock block, long previous) throws IOException {
+    private static long lastGroup(AlignedWalBlockCodec.DecodedBlock block, long previous) throws IOException {
         for (var group : block.groups()) {
             if (previous == Long.MAX_VALUE || group.id() != previous + 1)
                 throw new IOException("Noncontiguous committed ring groups");
@@ -257,7 +258,7 @@ final class BlockRingRecovery {
     }
 
     private record Reader(WalIoBackend.Handle io, long dataStart, long capacity, int alignment, long high, long low) {
-        RecoveredBlock read(long reservedStart, long tail) throws IOException {
+        RecoveredBlock read(long reservedStart, long tail, long previous) throws IOException {
             long cursor = reservedStart;
             long physical = cursor % capacity;
             ByteBuffer header = readFully(io, dataStart + physical, alignment);
@@ -272,9 +273,14 @@ final class BlockRingRecovery {
             if (length < alignment || length % alignment != 0 || length > AlignedWalBlockCodec.MAX_BLOCK_BYTES ||
                 length > tail - cursor || length > capacity - physical)
                 throw new IOException("Invalid committed ring block length");
-            var block = AlignedWalBlockCodec.decode(readFully(io, dataStart + physical, length), cursor,
-                high, low, alignment);
-            return new RecoveredBlock(reservedStart, cursor, cursor + length, block.groups());
+            // The first sector is already available, including after a wrap marker. The
+            // positioned read resumes at its end and the CRC still covers the full block.
+            ByteBuffer bytes = length == alignment ? header :
+                readFully(io, dataStart + physical, ByteBuffer.allocate(length).put(header));
+            // Borrow bodies only for this validation. Replay independently rereads and
+            // validates the committed blocks before passing owned records to its caller.
+            var block = AlignedWalBlockCodec.decodeForReadSelection(bytes, cursor, high, low, alignment);
+            return new RecoveredBlock(reservedStart, cursor, cursor + length, lastGroup(block, previous));
         }
 
         private void validatePadding(ByteBuffer header, long cursor, long span, long tail) throws IOException {
@@ -292,7 +298,10 @@ final class BlockRingRecovery {
     }
 
     private static ByteBuffer readFully(WalIoBackend.Handle io, long offset, int length) throws IOException {
-        ByteBuffer result = ByteBuffer.allocate(length);
+        return readFully(io, offset, ByteBuffer.allocate(length));
+    }
+
+    private static ByteBuffer readFully(WalIoBackend.Handle io, long offset, ByteBuffer result) throws IOException {
         while (result.hasRemaining()) {
             int n = io.read(result, offset + result.position());
             if (n <= 0) throw new IOException("Short ring read");

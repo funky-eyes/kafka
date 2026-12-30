@@ -65,6 +65,9 @@ final class BlockRingCheckpoint {
     private final long capacity;
     private final long high;
     private final long low;
+    // Allocated only on the first direct 4 KiB BANKED commit. All commits hold this
+    // checkpoint's monitor and positional writes finish before the next reuse.
+    private ByteBuffer bankBuffer;
     private State current;
     private boolean windowAllocatorClaimed;
     private boolean fenced;
@@ -409,8 +412,8 @@ final class BlockRingCheckpoint {
         try {
             // All copies describe the same state. Serialize and checksum it
             // once, while retaining the original write and force ordering.
-            ByteBuffer encoded = encodeSlot(candidate);
             if (layout == Layout.LEGACY) {
+                ByteBuffer encoded = encodeSlot(candidate);
                 int first = (int) (candidate.generation() % 3);
                 writeSlot(encoded, first);
                 io.force();
@@ -420,7 +423,12 @@ final class BlockRingCheckpoint {
                 // Leave all three copies of the current generation intact until
                 // every slot in the other bank is written and one force succeeds.
                 int first = bankStart(candidate);
-                for (int slot = first; slot < first + BANK_COPIES; slot++) writeSlot(encoded, slot);
+                if (layout == Layout.BANKED && alignment == 4096 && io.preferredWriteAlignment() == alignment) {
+                    writeSlot(encodeBank(candidate), first);
+                } else {
+                    ByteBuffer encoded = encodeSlot(candidate);
+                    for (int slot = first; slot < first + BANK_COPIES; slot++) writeSlot(encoded, slot);
+                }
                 barrier.force();
             }
             current = candidate;
@@ -459,8 +467,25 @@ final class BlockRingCheckpoint {
         writeSlot(encodeSlot(state), slot);
     }
 
+    private ByteBuffer encodeBank(State state) {
+        if (bankBuffer == null) {
+            bankBuffer = ByteBuffer.allocateDirect(BANK_COPIES * alignment + alignment - 1).alignedSlice(alignment);
+        }
+        bankBuffer.clear();
+        // The slot view bounds the CRC to one sector. Its header is fully
+        // overwritten on every commit and its zero-initialized padding never changes.
+        ByteBuffer first = encodeSlot(state, bankBuffer.slice(0, alignment));
+        for (int copy = 1; copy < BANK_COPIES; copy++) {
+            bankBuffer.put(copy * alignment, first, 0, alignment);
+        }
+        return bankBuffer;
+    }
+
     private ByteBuffer encodeSlot(State state) {
-        ByteBuffer data = ByteBuffer.allocate(alignment);
+        return encodeSlot(state, ByteBuffer.allocate(alignment));
+    }
+
+    private ByteBuffer encodeSlot(State state, ByteBuffer data) {
         data.putInt(MAGIC).putInt(layout.version).putInt(alignment).putInt(0).putLong(capacity)
             .putLong(state.generation()).putLong(state.head()).putLong(state.tail())
             .putLong(state.retiredLastGroup()).putLong(state.lastGroup()).putLong(high).putLong(low).putInt(0);
@@ -469,6 +494,7 @@ final class BlockRingCheckpoint {
         return data;
     }
 
+    /** Write one slot or a whole contiguous bank starting at the supplied slot. */
     private void writeSlot(ByteBuffer data, int slot) throws IOException {
         data.position(0);
         long offset = (long) slot * alignment;

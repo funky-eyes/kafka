@@ -23,7 +23,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -69,7 +70,8 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
     private final int maxAdmissionGroups;
     private final long maxAdmissionBytes;
     private final ArrayDeque<OpenBlock> sealedBlocks = new ArrayDeque<>();
-    private final Set<Request> outstanding = new HashSet<>();
+    // Completions return the same Request instances. Avoid hashing every group's records under the admission lock.
+    private final Set<Request> outstanding = Collections.newSetFromMap(new IdentityHashMap<>());
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
     private final Thread assembler;
     private OpenBlock activeBlock;
@@ -301,6 +303,7 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
             if (outstanding.size() >= maxAdmissionGroups || request.bytes() > maxAdmissionBytes - outstandingBytes)
                 return failedSubmission(
                         new WalCapacityExceededException("WAL queue full"));
+            OpenBlock previous = activeBlock;
             try {
                 reserveFor(request);
             } catch (IOException error) {
@@ -310,7 +313,9 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
                 outstanding.add(request);
                 outstandingBytes += request.bytes();
             }
-            lock.notifyAll();
+            // Intermediate appends leave the assembler's linger deadline unchanged. Opening or sealing a block
+            // changes its wait condition, including when sealing succeeds but the replacement cannot be reserved.
+            if (previous != activeBlock || (activeBlock != null && activeBlockIsFull())) lock.notifyAll();
         }
         if (rejected != null) {
             if (!(rejected instanceof WalCapacityExceededException)) fail(rejected);
@@ -381,9 +386,10 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
             while (true) {
                 OpenBlock block = awaitBlock();
                 if (block == null) return;
-                var batch = block.requests;
-                var completion = coordinator.submitOpen(block.reservation, batch.stream().map(Request::records).toList());
-                completion.whenComplete((results, error) -> complete(batch, results, error));
+                List<List<WalRecord>> groups = new ArrayList<>(block.requests.size());
+                for (Request request : block.requests) groups.add(request.records());
+                var completion = coordinator.submitOpen(block.reservation, groups);
+                completion.whenComplete((results, error) -> complete(block, results, error));
             }
         } catch (Throwable t) {
             fail(t);
@@ -402,11 +408,14 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
         }
     }
 
+    private boolean activeBlockIsFull() {
+        return activeBlock.requests.size() >= maxAdmissionGroups || activeBlock.bytes >= maxBlock;
+    }
+
     /** Caller holds the admission lock; waiting releases it for more appends. */
     private void waitForActiveBlock() throws InterruptedException {
         long deadline = System.nanoTime() + lingerNanos;
-        while (!closing && failure == null && sealedBlocks.isEmpty() &&
-            activeBlock.requests.size() < maxAdmissionGroups && activeBlock.bytes < maxBlock) {
+        while (!closing && failure == null && sealedBlocks.isEmpty() && !activeBlockIsFull()) {
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) return;
             TimeUnit.NANOSECONDS.timedWait(lock, remaining);
@@ -414,7 +423,8 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
     }
 
     private void complete(
-            List<Request> batch, List<List<WalAppendResult>> results, Throwable error) {
+            OpenBlock block, List<List<WalAppendResult>> results, Throwable error) {
+        List<Request> batch = block.requests;
         Throwable cause = normalize(error);
         if (cause != null && !(cause instanceof WalCapacityExceededException)) {
             fail(cause);
@@ -429,7 +439,8 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
                 blocks++;
                 groups += batch.size();
                 maxGroups = Math.max(maxGroups, batch.size());
-                for (var group : results) for (var result : group) bytes += result.length();
+                // The sealed length excludes padding but includes one commit marker per group.
+                bytes += block.bytes - AlignedWalBlockCodec.HEADER_BYTES - (long) batch.size() * WalRecordCodec.HEADER_BYTES;
             }
         }
         for (int i = 0; i < batch.size(); i++) {
@@ -519,11 +530,18 @@ public final class CoordinatedRingWalAdapter implements SharedWal {
      */
     public long reclaimWithIndexUpdate(RemoteCoverageWalReclaimPolicy policy, Object indexLock, LongConsumer updateIndex)
             throws IOException {
+        return reclaimWithIndexUpdate(policy, indexLock, null, updateIndex);
+    }
+
+    /** Prune matching addresses and finish cache maintenance under the same lock as head publication. */
+    public long reclaimWithIndexUpdate(RemoteCoverageWalReclaimPolicy policy, Object indexLock,
+                                       PartitionWalIndex index, LongConsumer updateIndex) throws IOException {
         Objects.requireNonNull(indexLock, "indexLock");
         Objects.requireNonNull(updateIndex, "updateIndex");
-        return coordinator.reclaim(policy, Long.MAX_VALUE, (retiredBefore, step) -> {
+        return coordinator.reclaim(policy, Long.MAX_VALUE, index != null, (retiredBefore, records, step) -> {
             synchronized (indexLock) {
                 long reclaimed = step.commit();
+                if (index != null) index.removeReclaimed(retiredBefore, records);
                 updateIndex.accept(retiredBefore);
                 return reclaimed;
             }

@@ -32,6 +32,14 @@ final class AlignedWalBlockCodec {
     static final int MAX_BLOCK_BYTES = 256 * 1024 * 1024;
     static final int VERSION = 1;
 
+    // Only the fixed ring writer pool borrows these buffers. Keep them separate from the
+    // backend's I/O scratch space: a wrap marker may be written after encoding the block.
+    private static final int WRITE_ALIGNMENT = 4096;
+    private static final int WRITE_BUFFER_BYTES = 1024 * 1024;
+    private static final byte[] ZERO_PADDING = new byte[WRITE_ALIGNMENT];
+    private static final ThreadLocal<ByteBuffer> WRITE_BUFFER = ThreadLocal.withInitial(() ->
+        ByteBuffer.allocateDirect(WRITE_BUFFER_BYTES + WRITE_ALIGNMENT - 1).alignedSlice(WRITE_ALIGNMENT));
+
     private AlignedWalBlockCodec() { }
 
     record Group(long id, List<WalRecord> records) {
@@ -58,6 +66,20 @@ final class AlignedWalBlockCodec {
 
     static EncodedBlock encodeWithLocations(long offset, long incarnationHigh, long incarnationLow,
                                             int alignment, List<Group> groups) {
+        return encodeInto(offset, incarnationHigh, incarnationLow, alignment, groups, false);
+    }
+
+    /**
+     * The writer must finish all positional writes before the next encode on this thread.
+     * Only the locations, never the borrowed bytes, may escape to the completion path.
+     */
+    static EncodedBlock encodeForWrite(long offset, long incarnationHigh, long incarnationLow,
+                                       int alignment, List<Group> groups) {
+        return encodeInto(offset, incarnationHigh, incarnationLow, alignment, groups, true);
+    }
+
+    private static EncodedBlock encodeInto(long offset, long incarnationHigh, long incarnationLow,
+                                           int alignment, List<Group> groups, boolean borrowBuffer) {
         checkAlignment(alignment);
         if (offset < 0 || offset % alignment != 0 || groups == null || groups.isEmpty())
             throw new IllegalArgumentException("invalid block offset or groups");
@@ -77,13 +99,15 @@ final class AlignedWalBlockCodec {
         if (rounded > MAX_BLOCK_BYTES || offset > Long.MAX_VALUE - rounded)
             throw new IllegalArgumentException("block exceeds supported size or address range");
         int length = Math.toIntExact(rounded);
-        ByteBuffer output = ByteBuffer.allocate(length).order(ByteOrder.BIG_ENDIAN);
+        boolean reuse = borrowBuffer && alignment == WRITE_ALIGNMENT && length <= WRITE_BUFFER_BYTES;
+        ByteBuffer output = reuse ? WRITE_BUFFER.get().slice(0, length) : ByteBuffer.allocate(length);
+        output.order(ByteOrder.BIG_ENDIAN);
         output.putInt(MAGIC).putInt(VERSION).putInt(length).putInt(Math.toIntExact(payload));
         output.putLong(offset).putLong(incarnationHigh).putLong(incarnationLow);
         output.putInt(groups.size()).putInt(0).putInt(0).putInt(0).putLong(0L);
-        List<List<WalAppendResult>> locations = new ArrayList<>();
+        List<List<WalAppendResult>> locations = new ArrayList<>(groups.size());
         for (Group group : groups) {
-            List<WalAppendResult> groupLocations = new ArrayList<>();
+            List<WalAppendResult> groupLocations = new ArrayList<>(group.records().size());
             for (WalRecord record : group.records()) {
                 long recordOffset = Math.addExact(offset, output.position());
                 int recordLength = WalRecordCodec.writeTo(output, record);
@@ -92,6 +116,8 @@ final class AlignedWalBlockCodec {
             WalRecordCodec.writeTo(output, WalRecord.groupCommit(group.id(), group.records().size()));
             locations.add(List.copyOf(groupLocations));
         }
+        // The checksum covers the aligned tail, including all padding bytes.
+        if (reuse) output.put(ZERO_PADDING, 0, output.remaining());
         output.putInt(CRC_OFFSET, checksum(output));
         output.position(0).limit(length);
         return new EncodedBlock(output.asReadOnlyBuffer(), List.copyOf(locations));

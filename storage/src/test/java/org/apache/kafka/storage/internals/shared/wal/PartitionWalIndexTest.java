@@ -18,6 +18,8 @@ package org.apache.kafka.storage.internals.shared.wal;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -155,6 +157,66 @@ class PartitionWalIndexTest {
         long completed = index.mutationRevision(reclaimed);
         index.removeBefore(150L);
         assertEquals(completed, index.mutationRevision(reclaimed));
+    }
+
+    @Test
+    void prunesOnlyExactReclaimedAddresses() {
+        var index = new PartitionWalIndex();
+        var first = WalRecord.data(1, 2, 0, 1, 10, 19, new byte[] {1});
+        var second = WalRecord.data(1, 2, 0, 1, 20, 29, new byte[] {2});
+        var replaced = WalRecord.data(1, 2, 1, 1, 10, 19, new byte[] {3});
+        var surviving = WalRecord.data(1, 2, 2, 1, 10, 19, new byte[] {4});
+        var key = WalPartitionKey.of(first);
+        var other = WalPartitionKey.of(replaced);
+        var entries = new ArrayList<AlignedWalBlockCodec.Entry>();
+        for (var record : List.of(first, second, replaced)) {
+            long offset = 100L * (entries.size() + 1);
+            int length = WalRecordCodec.encodedLength(record);
+            index.apply(record, new WalAppendResult(offset, length));
+            entries.add(new AlignedWalBlockCodec.Entry(record, offset, length));
+        }
+        index.apply(surviving, new WalAppendResult(500, WalRecordCodec.encodedLength(surviving)));
+        var retired = new PartitionWalIndex.ReclaimedRecords();
+        retired.collectReclaimed(new AlignedWalBlockCodec.DecodedBlock(4096, 0,
+            List.of(new AlignedWalBlockCodec.DecodedGroup(0, entries))));
+
+        // Replacing an indexed batch after validation must not invalidate the new address or its revision.
+        index.truncate(other, 10);
+        index.apply(replaced, new WalAppendResult(600, WalRecordCodec.encodedLength(replaced)));
+        long revision = index.mutationRevision(other);
+        index.removeReclaimed(500, retired);
+        assertTrue(index.ranges(key).isEmpty());
+        assertEquals(1, index.mutationRevision(key));
+        assertEquals(600, index.find(other, 10).orElseThrow().walOffset());
+        assertEquals(revision, index.mutationRevision(other));
+        assertEquals(0, index.mutationRevision(WalPartitionKey.of(surviving)));
+        assertEquals(2, index.partitionCount());
+        index.removeReclaimed(500, retired);
+        assertEquals(1, index.mutationRevision(key));
+    }
+
+    @Test
+    void oversizedReclaimFallsBackToWatermark() {
+        var index = new PartitionWalIndex();
+        var entries = new ArrayList<AlignedWalBlockCodec.Entry>();
+        int count = PartitionWalIndex.ReclaimedRecords.MAX_RECORDS + 1;
+        for (int i = 0; i < count; i++) {
+            var record = WalRecord.data(1, 2, 0, 1, i, i, new byte[] {1});
+            long offset = 100L * i;
+            int length = WalRecordCodec.encodedLength(record);
+            if (i == 0 || i == count - 1) index.apply(record, new WalAppendResult(offset, length));
+            entries.add(new AlignedWalBlockCodec.Entry(record, offset, length));
+        }
+        long head = count * 100L;
+        var survivor = WalRecord.data(1, 2, 0, 1, count, count, new byte[] {2});
+        index.apply(survivor, new WalAppendResult(head, WalRecordCodec.encodedLength(survivor)));
+        var retired = new PartitionWalIndex.ReclaimedRecords();
+        retired.collectReclaimed(new AlignedWalBlockCodec.DecodedBlock(1024 * 1024, 0,
+            List.of(new AlignedWalBlockCodec.DecodedGroup(0, entries))));
+        index.removeReclaimed(head, retired);
+        var remaining = index.ranges(WalPartitionKey.of(survivor));
+        assertEquals(1, remaining.size());
+        assertEquals(head, remaining.get(0).walOffset());
     }
 
     @Test

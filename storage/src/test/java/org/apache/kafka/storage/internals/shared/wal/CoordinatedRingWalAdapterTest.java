@@ -1,0 +1,98 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.kafka.storage.internals.shared.wal;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class CoordinatedRingWalAdapterTest {
+    private static final int BLOCK_BYTES = 4096;
+    private static final long LINGER_NANOS = TimeUnit.SECONDS.toNanos(30);
+
+    @TempDir
+    Path dir;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void thresholdEndsLinger(boolean fullByBytes) throws Exception {
+        // Two single-record groups each need a DATA header and a GROUP_COMMIT marker.
+        int payloadBudget = BLOCK_BYTES - AlignedWalBlockCodec.HEADER_BYTES - 4 * WalRecordCodec.HEADER_BYTES;
+        int maxGroups = fullByBytes ? 3 : 2;
+        try (var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("threshold"),
+                 new FileChannelWalIoBackend(), BLOCK_BYTES, BLOCK_BYTES, LINGER_NANOS, maxGroups, BLOCK_BYTES)) {
+            var first = wal.submitBatch(List.of(WalRecord.data(1, 2, 0, 1, 0, 0, new byte[1])));
+            first.reserved().get(1, TimeUnit.SECONDS);
+            assertThrows(TimeoutException.class, () -> first.durable().get(100, TimeUnit.MILLISECONDS));
+
+            int secondSize = fullByBytes ? payloadBudget - 1 : 1;
+            var second = wal.submitBatch(List.of(WalRecord.data(1, 2, 0, 1, 1, 1, new byte[secondSize])));
+            second.reserved().get(1, TimeUnit.SECONDS);
+            var firstLocation = first.durable().get(5, TimeUnit.SECONDS).get(0);
+            var secondLocation = second.durable().get(5, TimeUnit.SECONDS).get(0);
+            assertTrue(firstLocation.offset() < secondLocation.offset());
+            assertEquals(1, wal.blockStats().blocks());
+            assertEquals(2, wal.blockStats().groups());
+        }
+    }
+
+    @Test
+    void completedBytesExcludeCommitMarkersAndPadding() throws Exception {
+        try (var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("bytes"),
+                 new FileChannelWalIoBackend(), BLOCK_BYTES, BLOCK_BYTES, LINGER_NANOS, 2, BLOCK_BYTES)) {
+            var first = wal.submitBatch(List.of(
+                WalRecord.data(1, 2, 0, 1, 0, 0, new byte[100]),
+                WalRecord.data(1, 2, 0, 1, 1, 1, new byte[200])));
+            var second = wal.submitBatch(List.of(WalRecord.truncate(1, 2, 0, 1, 2)));
+            var data = first.durable().get(5, TimeUnit.SECONDS);
+            var truncate = second.durable().get(5, TimeUnit.SECONDS);
+            long written = data.get(0).length() + data.get(1).length() + truncate.get(0).length();
+            assertEquals(300 + 3 * WalRecordCodec.HEADER_BYTES, written);
+            assertEquals(new WalBlockStats(1, 2, written, 2), wal.blockStats());
+        }
+    }
+
+    @Test
+    void failedReplacementWakesAssembler() throws Exception {
+        try (var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("full"),
+                 new FileChannelWalIoBackend(), BLOCK_BYTES, BLOCK_BYTES, LINGER_NANOS, 4, 2L * BLOCK_BYTES)) {
+            var first = wal.submitBatch(List.of(WalRecord.data(1, 2, 0, 1, 0, 0, new byte[BLOCK_BYTES / 2])));
+            first.reserved().get(1, TimeUnit.SECONDS);
+            assertThrows(TimeoutException.class, () -> first.durable().get(100, TimeUnit.MILLISECONDS));
+
+            // The first block must be sealed, but the ring has no space for a second block.
+            var rejected = wal.submitBatch(List.of(WalRecord.data(1, 2, 0, 1, 1, 1, new byte[BLOCK_BYTES / 2])));
+            var failure = assertThrows(ExecutionException.class, () -> rejected.reserved().get(1, TimeUnit.SECONDS));
+            assertInstanceOf(WalCapacityExceededException.class, failure.getCause());
+            assertTrue(rejected.durable().isCompletedExceptionally());
+            first.durable().get(5, TimeUnit.SECONDS);
+            assertEquals(1, wal.blockStats().groups());
+        }
+    }
+}

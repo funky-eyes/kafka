@@ -159,6 +159,10 @@ final class ParallelRingBlockWriter implements AutoCloseable {
         }
     }
 
+    int preferredWriteAlignment() {
+        return io.preferredWriteAlignment();
+    }
+
     /** Charge both a writer slot and ring space before admitting any group. */
     OpenSubmission reserveOpen(int length) throws IOException {
         synchronized (lock) {

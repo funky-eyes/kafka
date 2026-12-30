@@ -57,6 +57,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -136,6 +137,100 @@ class ParallelBlockWalCorrectnessTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void bankedCheckpointWritesOneAlignedBankPerTransition(boolean aio) throws Exception {
+        Path path = dir.resolve("bank-write-" + aio);
+        try (var backend = new CountingBackend(aio); var io = backend.create(path)) {
+            backend.preferAlignedWrites = true;
+            io.preallocate(CAPACITY + CoordinatedRingWalAdapter.BANKED_METADATA_BYTES);
+            var checkpoint = BlockRingCheckpoint.initialize(io, ALIGNMENT, CAPACITY, 7, 8);
+            byte[] expected = Files.readAllBytes(path);
+            backend.countWrites.set(true);
+            backend.countForces.set(true);
+
+            var tail = checkpoint.advanceTail(ALIGNMENT, 0);
+            ByteBuffer bank = backend.lastWrite;
+            assertTrue(bank.isDirect());
+            assertEquals(0, bank.alignmentOffset(0, ALIGNMENT));
+            assertEquals(3 * ALIGNMENT, bank.capacity());
+            assertBankTransition(expected, path, tail);
+            assertBankTransition(expected, path, checkpoint.advanceHead(ALIGNMENT, 0));
+            var rebased = checkpoint.rebaseEmpty(CAPACITY);
+            assertBankTransition(expected, path, rebased);
+            assertSame(bank, backend.lastWrite);
+            assertEquals(3, backend.writes.get());
+            assertEquals(3, backend.forces.get());
+            assertEquals(rebased, BlockRingCheckpoint.open(io, ALIGNMENT, CAPACITY, 7, 8).checkpoint().current());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void bufferedBankedCheckpointRetainsSeparateWrites(boolean aio) throws Exception {
+        Path path = dir.resolve("buffered-bank-" + aio);
+        try (var backend = new CountingBackend(aio); var io = backend.create(path)) {
+            io.preallocate(CAPACITY + CoordinatedRingWalAdapter.BANKED_METADATA_BYTES);
+            var checkpoint = BlockRingCheckpoint.initialize(io, ALIGNMENT, CAPACITY, 7, 8);
+            backend.countWrites.set(true);
+            backend.countForces.set(true);
+            checkpoint.advanceTail(ALIGNMENT, 0);
+            assertEquals(3, backend.writes.get());
+            assertEquals(1, backend.forces.get());
+            assertFalse(backend.lastWrite.isDirect());
+        }
+    }
+
+    private static void assertBankTransition(byte[] expected, Path path, BlockRingCheckpoint.State state)
+        throws IOException {
+        // Independently construct the original v2 sector, including its zero padding.
+        ByteBuffer slot = ByteBuffer.allocate(ALIGNMENT);
+        slot.putInt(0x4b575243).putInt(2).putInt(ALIGNMENT).putInt(0).putLong(CAPACITY)
+            .putLong(state.generation()).putLong(state.head()).putLong(state.tail())
+            .putLong(state.retiredLastGroup()).putLong(state.lastGroup()).putLong(7).putLong(8);
+        CRC32C crc = new CRC32C();
+        crc.update(slot.array(), 0, 80);
+        crc.update(slot.array(), 84, ALIGNMENT - 84);
+        slot.putInt((int) crc.getValue());
+        int start = (int) (state.generation() % 2) * 3 * ALIGNMENT;
+        for (int i = 0; i < 3; i++) {
+            System.arraycopy(slot.array(), 0, expected, start + i * ALIGNMENT, ALIGNMENT);
+        }
+        assertArrayEquals(expected, Files.readAllBytes(path));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void interruptedBankWriteFencesWithoutForcingAndRecoversIntactCopies(boolean aio) throws Exception {
+        for (int prefix : List.of(32, ALIGNMENT + 32)) {
+            Path path = dir.resolve("torn-bank-" + aio + "-" + prefix);
+            try (var backend = new CountingBackend(aio); var io = backend.create(path)) {
+                backend.preferAlignedWrites = true;
+                io.preallocate(CAPACITY + CoordinatedRingWalAdapter.BANKED_METADATA_BYTES);
+                var checkpoint = BlockRingCheckpoint.initialize(io, ALIGNMENT, CAPACITY, 7, 8);
+                checkpoint.advanceTail(ALIGNMENT, 0);
+                var empty = checkpoint.advanceHead(ALIGNMENT, 0);
+                backend.maxWriteBytes = prefix;
+                backend.countWrites.set(true);
+                backend.countForces.set(true);
+                if (prefix < ALIGNMENT) backend.stallAtWrite = 2;
+                else backend.failAtWrite = 2;
+                assertThrows(IOException.class, () -> checkpoint.rebaseEmpty(CAPACITY));
+                assertThrows(IOException.class, checkpoint::current);
+                assertThrows(IOException.class, () -> checkpoint.advanceTail(2L * ALIGNMENT, 1));
+                assertEquals(2, backend.writes.get());
+                assertEquals(0, backend.forces.get());
+
+                // A complete first copy is enough for recovery to repair the other two.
+                backend.countWrites.set(false);
+                var recovered = BlockRingCheckpoint.open(io, ALIGNMENT, CAPACITY, 7, 8).checkpoint().current();
+                assertEquals(prefix < ALIGNMENT ? empty.generation() : empty.generation() + 1, recovered.generation());
+                assertEquals(prefix < ALIGNMENT ? ALIGNMENT : CAPACITY, recovered.tail());
+                assertEquals(recovered.head(), recovered.tail());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void checkpointCopiesRemainIdenticalWithPartialWrites(boolean aio) throws Exception {
         for (var layout : List.of(BlockRingCheckpoint.Layout.LEGACY, BlockRingCheckpoint.Layout.BANKED)) {
             Path path = dir.resolve("partial-checkpoint-" + layout + "-" + aio);
@@ -201,8 +296,13 @@ class ParallelBlockWalCorrectnessTest {
             checkpoint.advanceTail(ALIGNMENT, 0);
             var reopened = BlockRingCheckpoint.open(io, ALIGNMENT, CAPACITY, 7, 8);
             assertEquals(ALIGNMENT, reopened.checkpoint().current().scanCeiling());
-            assertEquals(1, reopened.scan().blocks().size());
-            assertEquals(0, reopened.scan().blocks().get(0).groups().get(0).records().get(0).record().firstOffset());
+            assertEquals(List.of(new BlockRingRecovery.RecoveredBlock(0, 0, ALIGNMENT, 0)), reopened.scan().blocks());
+            var recovered = reopened.scan().blocks().get(0);
+            ByteBuffer bytes = ByteBuffer.allocate(Math.toIntExact(recovered.end() - recovered.blockStart()));
+            long physical = reopened.checkpoint().metadataBytes() + recovered.blockStart() % CAPACITY;
+            while (bytes.hasRemaining()) assertTrue(io.read(bytes, physical + bytes.position()) > 0);
+            var decoded = AlignedWalBlockCodec.decode(bytes.flip(), recovered.blockStart(), 7, 8, ALIGNMENT);
+            assertEquals(0, decoded.groups().get(0).records().get(0).record().firstOffset());
             byte[] before = Files.readAllBytes(path);
             assertThrows(IOException.class, () -> BlockRingCheckpoint.open(io, ALIGNMENT, CAPACITY));
             assertThrows(IOException.class, () -> BlockRingCheckpoint.openByFileSize(io, ALIGNMENT, fileBytes));
@@ -863,6 +963,72 @@ class ParallelBlockWalCorrectnessTest {
             assertTrue(wal.reclaim(new RemoteCoverageWalReclaimPolicy(matching), 1) > 0);
         }
         assertReplayByFileSize(path, aio, CAPACITY + CoordinatedRingWalAdapter.BANKED_METADATA_BYTES, List.of());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ringPrunesOnlyWholeApprovedBlocks(boolean aio) throws Exception {
+        var remote = new RemoteObjectIndex();
+        var partition = new SharedPartitionId(1, 2, 0);
+        var crc = new CRC32C();
+        crc.update(0);
+        remote.add(new SharedObjectMetadata(1, 2, 0, List.of(
+            new SharedObjectRange(partition, new OffsetRange(0, 1), 1, 0, 1, crc.getValue()),
+            new SharedObjectRange(partition, new OffsetRange(1, 2), 1, 1, 1, crc.getValue()))));
+        var policy = new RemoteCoverageWalReclaimPolicy(remote);
+        var index = new PartitionWalIndex();
+        var lock = new Object();
+        var key = new WalPartitionKey(1, 2, 0);
+        try (var backend = backend(aio);
+             var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("prune-" + aio),
+                 backend, CAPACITY, ALIGNMENT, 0, 8, CAPACITY)) {
+            var first = record(0, 1);
+            index.apply(first, wal.append(first).get(10, TimeUnit.SECONDS));
+            var partial = List.of(record(1, 1), record(2, 1));
+            index.applyDataGroup(partial, wal.appendBatch(partial).get(10, TimeUnit.SECONDS));
+            // Also ensures the preceding completion has finished publishing the second block.
+            var last = record(3, 1);
+            index.apply(last, wal.append(last).get(10, TimeUnit.SECONDS));
+            var callbacks = new AtomicInteger();
+            assertEquals(ALIGNMENT, wal.reclaimWithIndexUpdate(policy, lock, index, head -> {
+                assertTrue(Thread.holdsLock(lock));
+                assertEquals(ALIGNMENT, head);
+                assertEquals(head, wal.reclaimedBeforeOffset());
+                assertTrue(index.find(key, 0).isEmpty());
+                assertTrue(index.find(key, 1).isPresent());
+                callbacks.incrementAndGet();
+            }));
+            assertEquals(1, callbacks.get());
+            assertEquals(3, index.ranges(key).size());
+            assertEquals(1, index.mutationRevision(key));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedHeadForceKeepsTheIndexIntact(boolean aio) throws Exception {
+        var remote = new RemoteObjectIndex();
+        var crc = new CRC32C();
+        crc.update(0);
+        remote.add(new SharedObjectMetadata(1, 1, 0, List.of(new SharedObjectRange(
+            new SharedPartitionId(1, 2, 0), new OffsetRange(0, 1), 1, 0, 1, crc.getValue()))));
+        var index = new PartitionWalIndex();
+        try (var backend = new CountingBackend(aio);
+             var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("prune-failure-" + aio),
+                 backend, CAPACITY, ALIGNMENT, 0, 8, CAPACITY)) {
+            var first = record(0, 1);
+            var written = wal.append(first).get(10, TimeUnit.SECONDS);
+            index.apply(first, written);
+            wal.append(record(1, 1)).get(10, TimeUnit.SECONDS);
+            backend.failAtForce = 1;
+            backend.countForces.set(true);
+            var callbacks = new AtomicInteger();
+            assertThrows(IOException.class, () -> wal.reclaimWithIndexUpdate(
+                new RemoteCoverageWalReclaimPolicy(remote), new Object(), index, head -> callbacks.incrementAndGet()));
+            assertEquals(0, callbacks.get());
+            assertEquals(written.offset(), index.find(WalPartitionKey.of(first), 0).orElseThrow().walOffset());
+            assertEquals(0, index.mutationRevision(WalPartitionKey.of(first)));
+        }
     }
 
     @ParameterizedTest
@@ -2127,7 +2293,7 @@ class ParallelBlockWalCorrectnessTest {
             backend.gateBankWrites = true;
             backend.countForces.set(true);
             backend.failAtForce = fail ? 2 : 0;
-            // Let advanceHead finish, but hold the first slot of rebaseEmpty.
+            // Let advanceHead finish, but hold the bank write of rebaseEmpty.
             backend.releaseFirstBank.countDown();
             var reclaim = executor.submit(() -> wal.reclaim((record, location) -> true, ALIGNMENT));
             try {
@@ -2266,6 +2432,9 @@ class ParallelBlockWalCorrectnessTest {
         private final AtomicInteger reads = new AtomicInteger();
         private final AtomicInteger maxReadRequest = new AtomicInteger();
         private volatile int failAtWrite;
+        private volatile int stallAtWrite;
+        private volatile ByteBuffer lastWrite;
+        private boolean preferAlignedWrites;
         private volatile int failAtRead;
         private volatile long failReadAtPosition = -1;
         private volatile int failAtForce;
@@ -2320,6 +2489,11 @@ class ParallelBlockWalCorrectnessTest {
         private Handle wrap(Handle handle) {
             return new Handle() {
                 @Override
+                public int preferredWriteAlignment() {
+                    return preferAlignedWrites ? ALIGNMENT : handle.preferredWriteAlignment();
+                }
+
+                @Override
                 public long size() throws IOException {
                     return handle.size();
                 }
@@ -2348,14 +2522,18 @@ class ParallelBlockWalCorrectnessTest {
 
                 @Override
                 public int write(ByteBuffer src, long position) throws IOException {
-                    if (countWrites.get() && writes.incrementAndGet() == failAtWrite)
-                        throw new IOException("injected WAL write failure");
-                    if (gateBankWrites && position < CoordinatedRingWalAdapter.BANKED_METADATA_BYTES) {
-                        int slot = bankWrites.incrementAndGet();
-                        if (slot == 1) {
+                    if (countWrites.get()) {
+                        lastWrite = src;
+                        int attempt = writes.incrementAndGet();
+                        if (attempt == failAtWrite) throw new IOException("injected WAL write failure");
+                        if (attempt == stallAtWrite) return 0;
+                    }
+                    if (gateBankWrites && (position == 0 || position == 3L * ALIGNMENT)) {
+                        int bank = bankWrites.incrementAndGet();
+                        if (bank == 1) {
                             firstBankEntered.countDown();
                             awaitGate(releaseFirstBank);
-                        } else if (slot == 4) {
+                        } else if (bank == 2) {
                             secondBankEntered.countDown();
                             awaitGate(releaseSecondBank);
                         }

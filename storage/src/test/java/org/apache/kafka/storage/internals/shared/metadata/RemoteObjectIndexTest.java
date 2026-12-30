@@ -36,6 +36,29 @@ class RemoteObjectIndexTest {
     private static final SharedPartitionId OTHER_PARTITION = new SharedPartitionId(3, 4, 1);
 
     @Test
+    void appendLookupTracksSparseRangesAcrossRestore() {
+        RemoteObjectIndex index = new RemoteObjectIndex();
+        assertTrue(index.findForAppend(PARTITION, 0).isEmpty());
+        // Checkpoint order need not be offset order. The hole at the head must not hide later data.
+        index.restore(List.of(
+            new RemoteObjectIndex.RangeReference(30, range(PARTITION, 150, 200, 888)),
+            new RemoteObjectIndex.RangeReference(31, range(PARTITION, 50, 100, 777)),
+            new RemoteObjectIndex.RangeReference(32, range(OTHER_PARTITION, 10, 20, 999))));
+        assertEquals(30, index.findForAppend(PARTITION, 150).orElseThrow().objectId());
+        assertEquals(32, index.findForAppend(OTHER_PARTITION, 10).orElseThrow().objectId());
+        index.add(object(10, 0, 50, 123));
+        assertEquals(30, index.findForAppend(PARTITION, 199).orElseThrow().objectId());
+        assertTrue(index.findForAppend(PARTITION, 100).isEmpty());
+        assertTrue(index.findForAppend(PARTITION, 200).isEmpty());
+        index.add(object(11, 200, 250, 456));
+        index.add(object(12, 150, 200, 888));
+        assertEquals(12, index.findForAppend(PARTITION, 150).orElseThrow().objectId());
+        for (long offset : new long[] {0, 49, 50, 99, 100, 149, 150, 199, 200, 249, 250, Long.MAX_VALUE}) {
+            assertEquals(index.find(PARTITION, offset), index.findForAppend(PARTITION, offset));
+        }
+    }
+
+    @Test
     void rangeIteratorStartsAtContainingOrNextBatch() {
         RemoteObjectIndex index = new RemoteObjectIndex();
         index.add(object(10, 0, 100, 777));

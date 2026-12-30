@@ -171,7 +171,8 @@ public final class SharedLogSegment extends LogSegment {
         SharedAppendScope scope = SharedAppendScope.current();
         if (scope != null) {
             scope.claimPartition(partition);
-            appendTracked(largestOffset, records, scope.tracker(), scope.generation());
+            // SharedUnifiedLog obtains its own confirmation after publishing Kafka state.
+            appendAndReserve(largestOffset, records, scope.tracker(), scope.generation(), scope);
             return;
         }
         if (records.sizeInBytes() == 0) {
@@ -203,14 +204,27 @@ public final class SharedLogSegment extends LogSegment {
         PartitionDurableOffsetTracker tracker,
         long generation
     ) throws IOException {
+        var reservation = appendAndReserve(largestOffset, records, tracker, generation, SharedAppendScope.current());
+        // Only a caller observing the result needs a cancellation-isolated future.
+        return reservation == null ? CompletableFuture.completedFuture(null) : reservation.confirmed();
+    }
+
+    /** Returns the bound reservation, or null for an empty append. */
+    private PartitionDurableOffsetTracker.Reservation appendAndReserve(
+        long largestOffset,
+        MemoryRecords records,
+        PartitionDurableOffsetTracker tracker,
+        long generation,
+        SharedAppendScope scope
+    ) throws IOException {
         Objects.requireNonNull(records, "records");
         Objects.requireNonNull(tracker, "tracker");
         if (records.sizeInBytes() == 0) {
-            return CompletableFuture.completedFuture(null);
+            return null;
         }
         List<KafkaRecordBatchAdapter.SerializedBatch> serialized = KafkaRecordBatchAdapter.serializeBatches(records);
         if (serialized.isEmpty()) {
-            return CompletableFuture.completedFuture(null);
+            return null;
         }
         validateLargestOffsetBeforeWal(largestOffset, serialized);
         List<SharedStorageEngine.OwnedDataBatch> group = batchesRequiringWal(serialized);
@@ -219,7 +233,6 @@ public final class SharedLogSegment extends LogSegment {
         PartitionDurableOffsetTracker.Reservation reservation =
             tracker.reserve(generation, firstOffset, endOffset, records.sizeInBytes());
         storage.recordTrackedAppend();
-        SharedAppendScope scope = SharedAppendScope.current();
         CompletableFuture<Void> materializedAndDurable = new CompletableFuture<>();
         CompletableFuture<Void> published = scope == null ? CompletableFuture.completedFuture(null) : scope.published();
         reservation.bind(materializedAndDurable, published);
@@ -257,7 +270,7 @@ public final class SharedLogSegment extends LogSegment {
                 materializedAndDurable.completeExceptionally(failure);
             }
         });
-        return reservation.confirmed();
+        return reservation;
     }
 
     private static WalCapacityExceededException unadmittedCapacityFailure(CompletableFuture<Void> reserved) {
@@ -357,7 +370,7 @@ public final class SharedLogSegment extends LogSegment {
     }
 
     private boolean isRemoteDurable(KafkaRecordBatchAdapter.SerializedBatch batch) {
-        var reference = storage.remoteIndex().find(partition, batch.firstOffset());
+        var reference = storage.remoteIndex().findForAppend(partition, batch.firstOffset());
         if (reference.isEmpty()) {
             return false;
         }

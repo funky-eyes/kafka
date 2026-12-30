@@ -47,6 +47,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class RemoteObjectIndex {
     private final ConcurrentHashMap<SharedPartitionId, ConcurrentNavigableMap<Long, RangeReference>> byPartition =
         new ConcurrentHashMap<>();
+    // Exclusive maximum across all primary ranges, including ranges beyond a hole.
+    private final ConcurrentHashMap<SharedPartitionId, Long> highestRangeEnds = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<SharedPartitionId, ConcurrentNavigableMap<Long, RangeReference>> alternates =
         new ConcurrentHashMap<>();
     private final ConcurrentHashMap<SharedPartitionId, PartitionRemoteCoverage> coverage = new ConcurrentHashMap<>();
@@ -108,6 +110,13 @@ public final class RemoteObjectIndex {
                 alternate.range().partition(), ignored -> new ConcurrentSkipListMap<>()
             ).put(alternate.range().offsets().startOffset(), alternate);
         }
+        // The staged ranges are ordered and disjoint. Publish a conservative bound before
+        // any corresponding primary becomes visible. Late older ranges cannot lower it.
+        stagedByPartition.forEach((partition, staged) -> {
+            if (!staged.isEmpty()) {
+                highestRangeEnds.merge(partition, staged.lastEntry().getValue().range().offsets().endOffset(), Math::max);
+            }
+        });
         Set<SharedPartitionId> changedPartitions = new HashSet<>();
         for (RangeReference reference : updates) {
             SharedObjectRange range = reference.range();
@@ -223,6 +232,13 @@ public final class RemoteObjectIndex {
             return incoming;
         }
         return existing;
+    }
+
+    /** Skip the ordered lookup for new tail appends. A bound alone never proves remote coverage. */
+    public Optional<RangeReference> findForAppend(SharedPartitionId partition, long offset) {
+        Long end = highestRangeEnds.get(partition);
+        if (end == null || offset >= end) return Optional.empty();
+        return find(partition, offset);
     }
 
     public Optional<RangeReference> find(SharedPartitionId partition, long offset) {

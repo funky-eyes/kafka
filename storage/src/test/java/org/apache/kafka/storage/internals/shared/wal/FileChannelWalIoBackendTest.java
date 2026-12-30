@@ -16,20 +16,41 @@
  */
 package org.apache.kafka.storage.internals.shared.wal;
 
+import org.apache.kafka.storage.internals.shared.metadata.OffsetRange;
+import org.apache.kafka.storage.internals.shared.metadata.RemoteObjectIndex;
+import org.apache.kafka.storage.internals.shared.metadata.SharedObjectMetadata;
+import org.apache.kafka.storage.internals.shared.metadata.SharedObjectRange;
+import org.apache.kafka.storage.internals.shared.metadata.SharedPartitionId;
+
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.zip.CRC32C;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 
 class FileChannelWalIoBackendTest {
 
@@ -59,6 +80,169 @@ class FileChannelWalIoBackendTest {
                 handle.force();
             }
             assertEquals(3, backend.size(path));
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void alignedDirectWritesHonorPositionsAndFallback() throws Exception {
+        int page = 4096;
+        ByteBuffer buffer = ByteBuffer.allocateDirect(4 * page).alignedSlice(page);
+        try (var handle = FileChannelWalIoBackend.direct().create(tempDir.resolve("direct"))) {
+            assertEquals(page, handle.preferredWriteAlignment());
+            handle.preallocate(2L * page);
+            buffer.putInt(page, 42);
+            ByteBuffer source = buffer.asReadOnlyBuffer().position(page).limit(2 * page);
+            assertThrows(IOException.class, () -> handle.write(source, 1));
+            assertThrows(IOException.class, () -> handle.write(source.duplicate().limit(2 * page - 1), 0));
+            assertEquals(page, handle.write(source, 0));
+            assertFalse(source.hasRemaining());
+
+            // The offset and length are legal, but the source address requires the staging buffer.
+            buffer.putInt(1, 99);
+            ByteBuffer unaligned = buffer.asReadOnlyBuffer().position(1).limit(1 + page);
+            assertEquals(page, handle.write(unaligned, page));
+            assertFalse(unaligned.hasRemaining());
+            handle.force();
+            ByteBuffer result = ByteBuffer.allocate(2 * page);
+            assertEquals(2 * page, handle.read(result, 0));
+            assertEquals(42, result.getInt(0));
+            assertEquals(99, result.getInt(page));
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void alignedDirectReadsHonorPositionsAndFallback() throws Exception {
+        int page = 4096;
+        try (var handle = FileChannelWalIoBackend.direct().create(tempDir.resolve("direct-read"))) {
+            assertEquals(page, handle.preferredReadAlignment());
+            handle.preallocate(2L * page);
+            assertEquals(page, handle.write(ByteBuffer.allocate(page).putInt(0, 42), page));
+            handle.force();
+            ByteBuffer dst = ByteBuffer.allocateDirect(4 * page).alignedSlice(page).position(page).limit(2 * page);
+            assertThrows(IOException.class, () -> handle.read(dst, 1));
+            assertThrows(IOException.class, () -> handle.read(dst.duplicate().limit(2 * page - 1), page));
+            assertThrows(IllegalArgumentException.class, () -> handle.read(dst.asReadOnlyBuffer(), page));
+            assertEquals(page, handle.read(dst, page));
+            assertEquals(2 * page, dst.position());
+            assertEquals(42, dst.getInt(page));
+
+            // A legal transfer with an unaligned address still needs the staging buffer.
+            dst.position(1).limit(1 + page);
+            assertEquals(page, handle.read(dst, page));
+            assertEquals(1 + page, dst.position());
+            assertEquals(42, dst.getInt(1));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void remoteReclaimReusesAlignedReads(boolean aligned) throws Exception {
+        int page = 4096;
+        int limit = 1024 * 1024;
+        int capacity = limit + 5 * page;
+        long start = CoordinatedRingWalAdapter.BANKED_METADATA_BYTES;
+        try (var backend = new FileChannelWalIoBackend(); var io = backend.create(tempDir.resolve("reclaim"))) {
+            assertEquals(0, io.preferredReadAlignment());
+            io.preallocate(start + capacity);
+            var checkpoint = BlockRingCheckpoint.initialize(io, page, capacity, 7, 8);
+            var allocator = new BlockRingAllocator(capacity, page);
+            var reader = mock(WalIoBackend.Handle.class);
+            doReturn(aligned ? page : 0).when(reader).preferredReadAlignment();
+            var writer = new ParallelRingBlockWriter(io, allocator, start, capacity, page, 7, 8, 1, 8);
+            try (var coordinator = new RingBlockCommitCoordinator(allocator, checkpoint, writer, reader, start,
+                    new BlockRingRecovery.Scan(List.of(), -1), page, capacity, 7, 8)) {
+                var index = new RemoteObjectIndex();
+                var policy = new RemoteCoverageWalReclaimPolicy(index);
+                // Two pages, one page, then a block larger than the reuse limit. A final
+                // append ensures all preceding publication callbacks have finished.
+                for (var record : List.of(coveredData(index, 0, page), coveredData(index, 1, 1),
+                        coveredData(index, 2, limit), WalRecord.truncate(1, 2, 0, 1, 3))) {
+                    coordinator.appendGroups(List.of(List.of(record))).get(10, TimeUnit.SECONDS);
+                }
+                doReturn(0).when(reader).read(any(), anyLong());
+                assertThrows(IOException.class, () -> coordinator.reclaim(policy, page));
+                doAnswer(call -> {
+                    ByteBuffer dst = call.getArgument(0);
+                    int read = io.read(dst, call.getArgument(1));
+                    dst.put(AlignedWalBlockCodec.HEADER_BYTES, (byte) 0);
+                    return read;
+                }).when(reader).read(any(), anyLong());
+                assertThrows(WalCorruptionException.class, () -> coordinator.reclaim(policy, page));
+                assertEquals(0, checkpoint.current().head());
+
+                List<ByteBuffer> reads = new ArrayList<>();
+                doAnswer(call -> {
+                    ByteBuffer dst = call.getArgument(0);
+                    if (dst.position() == 0) reads.add(dst);
+                    int originalLimit = dst.limit();
+                    // Split every multi-page block into legal page-sized transfers.
+                    dst.limit(Math.min(originalLimit, dst.position() + page));
+                    try {
+                        return io.read(dst, call.getArgument(1));
+                    } finally {
+                        dst.limit(originalLimit);
+                    }
+                }).when(reader).read(any(), anyLong());
+                assertEquals(0, coordinator.reclaim((record, location) -> false, page));
+                assertFalse(reads.get(0).isDirect(), "external policies do not borrow the scratch buffer");
+                reads.clear();
+                long expected = capacity - page;
+                assertEquals(expected, coordinator.reclaim(policy, expected));
+                assertEquals(3, reads.size());
+                assertEquals(aligned, reads.get(0).isDirect());
+                assertEquals(aligned, reads.get(1).isDirect());
+                if (aligned) {
+                    assertSame(reads.get(0), reads.get(1));
+                    assertEquals(0, reads.get(0).alignmentOffset(0, page));
+                    assertEquals(limit, reads.get(0).capacity());
+                }
+                assertFalse(reads.get(2).isDirect());
+                assertEquals(expected, checkpoint.current().head());
+            }
+        }
+    }
+
+    private static WalRecord coveredData(RemoteObjectIndex index, int offset, int size) {
+        byte[] data = new byte[size];
+        Arrays.fill(data, (byte) (offset + 1));
+        CRC32C crc = new CRC32C();
+        crc.update(data, 0, size);
+        var range = new SharedObjectRange(new SharedPartitionId(1, 2, 0), new OffsetRange(offset, offset + 1),
+            1, 0, size, crc.getValue());
+        index.add(new SharedObjectMetadata(offset + 1, size, crc.getValue(), List.of(range)));
+        return WalRecord.data(1, 2, 0, 1, offset, offset, data);
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void alignedRingWritesKeepWrapAndDataSeparate() throws Exception {
+        int page = 4096;
+        int capacity = 4 * page;
+        Path path = tempDir.resolve("wrap");
+        byte[] payload = new byte[page + 1];
+        Arrays.fill(payload, (byte) 0x5a);
+        try (var backend = FileChannelWalIoBackend.direct();
+             var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(
+                 path, backend, capacity, 2 * page, 0, 8, capacity)) {
+            wal.append(WalRecord.data(1, 2, 0, 1, 0, 0, new byte[page])).get(10, TimeUnit.SECONDS);
+            wal.append(WalRecord.data(1, 2, 0, 1, 1, 1, new byte[] {7})).get(10, TimeUnit.SECONDS);
+            assertEquals(2L * page, wal.reclaim((record, location) -> record.firstOffset() == 0));
+            // One page remains at the physical end. The writer encodes the two-page
+            // block before staging its wrap marker, then writes the block at the start.
+            wal.append(WalRecord.data(1, 2, 0, 1, 2, 2, payload)).get(10, TimeUnit.SECONDS);
+            assertEquals(capacity, wal.usedBytes());
+        }
+        try (var backend = FileChannelWalIoBackend.direct();
+             var wal = CoordinatedRingWalAdapter.reopenByFileSize(path, backend,
+                 capacity + CoordinatedRingWalAdapter.BANKED_METADATA_BYTES, 0, 8, capacity)) {
+            List<Long> offsets = new ArrayList<>();
+            wal.replay((record, location) -> {
+                offsets.add(record.firstOffset());
+                if (record.firstOffset() == 2) assertEquals(ByteBuffer.wrap(payload), record.payload());
+            });
+            assertEquals(List.of(1L, 2L), offsets);
         }
     }
 

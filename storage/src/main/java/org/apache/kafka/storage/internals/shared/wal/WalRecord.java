@@ -231,6 +231,10 @@ public final class WalRecord {
         return payload.asReadOnlyBuffer();
     }
 
+    int payloadSize() {
+        return payload.remaining();
+    }
+
     ByteBuffer payloadUnsafe() {
         return payload.duplicate();
     }

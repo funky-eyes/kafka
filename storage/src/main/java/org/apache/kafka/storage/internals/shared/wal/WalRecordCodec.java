@@ -36,7 +36,7 @@ final class WalRecordCodec {
 
     /** Returns the encoded size without computing the payload checksum. */
     static int encodedLength(WalRecord record) {
-        int totalLength = Math.addExact(HEADER_BYTES, record.payloadUnsafe().remaining());
+        int totalLength = Math.addExact(HEADER_BYTES, record.payloadSize());
         if (totalLength > MAX_RECORD_BYTES) {
             throw new IllegalArgumentException("WAL record exceeds maximum size: " + totalLength);
         }

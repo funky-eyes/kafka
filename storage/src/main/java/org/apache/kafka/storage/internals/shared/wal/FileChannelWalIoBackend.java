@@ -138,6 +138,10 @@ public final class FileChannelWalIoBackend implements WalIoBackend {
             if (!direct) return channel.read(destination, position);
             if (destination.isReadOnly()) throw new IllegalArgumentException("Read-only destination");
             if (!destination.hasRemaining()) return 0;
+            if (canTransferDirectly(destination)) {
+                checkAlignment(destination.remaining(), position);
+                return channel.read(destination, position);
+            }
             ByteBuffer aligned = alignedBuffer(destination.remaining(), position);
             int read = channel.read(aligned, position);
             if (read > 0) destination.put(aligned.flip());
@@ -145,9 +149,23 @@ public final class FileChannelWalIoBackend implements WalIoBackend {
         }
 
         @Override
+        public int preferredReadAlignment() {
+            return preferredWriteAlignment();
+        }
+
+        @Override
+        public int preferredWriteAlignment() {
+            return direct ? DIRECT_IO_ALIGNMENT : 0;
+        }
+
+        @Override
         public int write(ByteBuffer source, long position) throws IOException {
             if (!direct) return channel.write(source, position);
             if (!source.hasRemaining()) return 0;
+            if (canTransferDirectly(source)) {
+                checkAlignment(source.remaining(), position);
+                return channel.write(source, position);
+            }
             ByteBuffer aligned = alignedBuffer(source.remaining(), position);
             ByteBuffer copy = source.duplicate();
             copy.limit(copy.position() + aligned.remaining());
@@ -157,13 +175,22 @@ public final class FileChannelWalIoBackend implements WalIoBackend {
             return written;
         }
 
+        private boolean canTransferDirectly(ByteBuffer buffer) {
+            return buffer.isDirect() && buffer.remaining() <= PREALLOCATION_CHUNK_BYTES &&
+                buffer.alignmentOffset(buffer.position(), DIRECT_IO_ALIGNMENT) == 0;
+        }
+
         private ByteBuffer alignedBuffer(int bytes, long position) throws IOException {
-            if (position < 0 || position % DIRECT_IO_ALIGNMENT != 0 || bytes % DIRECT_IO_ALIGNMENT != 0) {
-                throw new IOException("Direct WAL I/O requires aligned position and length: " + position + ", " + bytes);
-            }
+            checkAlignment(bytes, position);
             ByteBuffer buffer = DIRECT_BUFFER.get();
             buffer.clear().limit(Math.min(bytes, PREALLOCATION_CHUNK_BYTES));
             return buffer;
+        }
+
+        private void checkAlignment(int bytes, long position) throws IOException {
+            if (position < 0 || position % DIRECT_IO_ALIGNMENT != 0 || bytes % DIRECT_IO_ALIGNMENT != 0) {
+                throw new IOException("Direct WAL I/O requires aligned position and length: " + position + ", " + bytes);
+            }
         }
 
         @Override

@@ -122,7 +122,17 @@ public interface WalIoBackend extends AutoCloseable {
 
         int read(ByteBuffer destination, long position) throws IOException;
 
+        /** Preferred alignment in bytes for direct read buffers, or zero for the ordinary buffered path. */
+        default int preferredReadAlignment() {
+            return 0;
+        }
+
         int write(ByteBuffer source, long position) throws IOException;
+
+        /** Preferred alignment in bytes for direct write buffers, or zero for the ordinary buffered path. */
+        default int preferredWriteAlignment() {
+            return 0;
+        }
 
         /**
          * Submit independent positional writes as a batch. Return only after every

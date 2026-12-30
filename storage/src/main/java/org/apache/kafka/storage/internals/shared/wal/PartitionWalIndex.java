@@ -18,6 +18,7 @@ package org.apache.kafka.storage.internals.shared.wal;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -306,6 +307,66 @@ public final class PartitionWalIndex {
                 }
             });
         }
+    }
+
+    private record ReclaimedRecord(long firstOffset, long walOffset) { }
+
+    /** Per-retirement scratch. No record, payload or borrowed block may survive validation here. */
+    static final class ReclaimedRecords {
+        // A single large block can contain many tiny records. Bound scratch independently
+        // of the block count and use the watermark scan if this batch exceeds the limit.
+        static final int MAX_RECORDS = 8192;
+        private final Map<WalPartitionKey, List<ReclaimedRecord>> partitions = new HashMap<>();
+        private int count;
+
+        void collectReclaimed(AlignedWalBlockCodec.DecodedBlock block) {
+            if (count > MAX_RECORDS) return;
+            for (var group : block.groups()) {
+                for (var entry : group.records()) {
+                    WalRecord record = entry.record();
+                    if (record.type() != WalRecordType.DATA) continue;
+                    if (++count > MAX_RECORDS) {
+                        partitions.clear();
+                        return;
+                    }
+                    partitions.computeIfAbsent(WalPartitionKey.of(record), ignored -> new ArrayList<>())
+                        .add(new ReclaimedRecord(record.firstOffset(), entry.walOffset()));
+                }
+            }
+        }
+    }
+
+    /** Only invoked for fully verified blocks after the ring head has been forced. */
+    void removeReclaimed(long walOffsetExclusive, ReclaimedRecords reclaimed) {
+        if (reclaimed.count > ReclaimedRecords.MAX_RECORDS) {
+            removeBefore(walOffsetExclusive);
+            return;
+        }
+        for (var partition : reclaimed.partitions.entrySet()) {
+            WalPartitionKey key = partition.getKey();
+            MutationGate gate = mutationRevisions.get(key);
+            if (gate == null) continue;
+            synchronized (gate) {
+                var indexed = locations.get(key);
+                if (indexed == null) continue;
+                // Truncation or a concurrent replacement can make a whole partition a no-op.
+                // Advance its revision only when at least one original address is still live.
+                var records = partition.getValue();
+                if (records.stream().noneMatch(record -> matchesReclaimed(indexed, record, walOffsetExclusive))) continue;
+                gate.destructiveChange(() -> {
+                    for (var record : records) {
+                        if (matchesReclaimed(indexed, record, walOffsetExclusive)) indexed.remove(record.firstOffset());
+                    }
+                    if (indexed.isEmpty()) locations.remove(key, indexed);
+                });
+            }
+        }
+    }
+
+    private static boolean matchesReclaimed(Map<Long, WalLocation> indexed, ReclaimedRecord record, long head) {
+        if (record.walOffset() >= head) return false;
+        WalLocation current = indexed.get(record.firstOffset());
+        return current != null && current.walOffset() == record.walOffset();
     }
 
     /**
