@@ -1931,6 +1931,63 @@ class ParallelBlockWalCorrectnessTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void orderedBatchReadSkipsUnrequestedEntriesAndOwnsResultsAcrossBlocks(boolean aio) throws Exception {
+        Path path = dir.resolve("ordered-selection-" + aio);
+        try (var backend = new CountingBackend(aio);
+             var wal = CoordinatedRingWalAdapter.create(path, backend, CAPACITY, ALIGNMENT, 0)) {
+            var first = wal.appendBatch(List.of(record(0, 1), record(1, 7), record(2, 2))).get(10, TimeUnit.SECONDS);
+            var second = wal.appendBatch(List.of(record(3, 2), WalRecord.data(1, 2, 0, 1, 4, 4, new byte[] {42})))
+                .get(10, TimeUnit.SECONDS);
+            var a = new WalLocation(first.get(0).offset(), first.get(0).length(), 1, 0, 0);
+            var b = new WalLocation(first.get(2).offset(), first.get(2).length(), 1, 2, 2);
+            var c = new WalLocation(second.get(1).offset(), second.get(1).length(), 1, 4, 4);
+            backend.countReads.set(true);
+            backend.captureRead.set(true);
+            var ordered = wal.readBatch(List.of(a, b, c));
+            assertEquals(2, backend.reads.get());
+            assertEquals(List.of(0L, 2L, 4L), ordered.stream().map(WalRecord::firstOffset).toList());
+            var scratch = backend.capturedRead.get();
+            assertNotNull(scratch);
+            scratch.put(new byte[scratch.remaining()]);
+            assertEquals(42, ordered.get(2).payload().get());
+            assertEquals(1, ordered.get(2).payload().capacity());
+            assertThrows(UnsupportedOperationException.class, ordered::clear);
+
+            // A descending address or a repeated address must use the general grouping path.
+            var general = wal.readBatch(List.of(c, a, b, b, c));
+            assertEquals(List.of(4L, 0L, 2L, 2L, 4L), general.stream().map(WalRecord::firstOffset).toList());
+            assertEquals(4, backend.reads.get());
+            var wrongDuplicate = new WalLocation(b.walOffset(), b.length(), 9, 2, 2);
+            assertThrows(WalCorruptionException.class, () -> wal.readBatch(List.of(a, b, wrongDuplicate)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void orderedBatchReadRequiresExactAddressesAndReleasesEveryPin(boolean aio) throws Exception {
+        try (var backend = new CountingBackend(aio);
+             var wal = CoordinatedRingWalAdapter.create(dir.resolve("ordered-errors-" + aio), backend,
+                 CAPACITY, ALIGNMENT, 0)) {
+            var first = wal.append(record(0, 4)).get(10, TimeUnit.SECONDS);
+            var second = wal.append(record(1, 4)).get(10, TimeUnit.SECONDS);
+            var a = new WalLocation(first.offset(), first.length(), 1, 0, 0);
+            var b = new WalLocation(second.offset(), second.length(), 1, 1, 1);
+            for (long address : new long[] {first.offset() - 1, first.offset() + 1,
+                    first.offset() + first.length(), ALIGNMENT - 1L, ALIGNMENT}) {
+                var invalid = new WalLocation(address, first.length(), 1, 0, 0);
+                assertThrows(IOException.class, () -> wal.readBatch(List.of(invalid, b)));
+            }
+            var beyondTail = new WalLocation(2L * ALIGNMENT, second.length(), 1, 1, 1);
+            backend.countReads.set(true);
+            assertThrows(IOException.class, () -> wal.readBatch(List.of(a, beyondTail)));
+            assertEquals(0, backend.reads.get(), "finish address selection before any I/O");
+            assertEquals(2, wal.readBatch(List.of(a, b)).size());
+            assertEquals(2L * ALIGNMENT, wal.reclaim((record, location) -> true, CAPACITY));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void selectedBatchPayloadDoesNotRetainTheReadBlock(boolean aio) throws Exception {
         Path path = dir.resolve("selected-owned-read-" + aio);
         byte[] expected = {9, 8, 7, 6};
@@ -1966,8 +2023,9 @@ class ParallelBlockWalCorrectnessTest {
         Path path = dir.resolve("unselected-record-corruption-" + aio);
         try (WalIoBackend backend = backend(aio);
              var wal = CoordinatedRingWalAdapter.create(path, backend, CAPACITY, ALIGNMENT, 0)) {
-            var group = wal.appendBatch(List.of(record(0, 16), record(1, 16))).get(10, TimeUnit.SECONDS);
+            var group = wal.appendBatch(List.of(record(0, 16), record(1, 16), record(2, 16))).get(10, TimeUnit.SECONDS);
             var first = new WalLocation(group.get(0).offset(), group.get(0).length(), 1, 0, 0);
+            var last = new WalLocation(group.get(2).offset(), group.get(2).length(), 1, 2, 2);
             try (FileChannel file = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
                 ByteBuffer block = ByteBuffer.allocate(ALIGNMENT);
                 while (block.hasRemaining()) assertTrue(file.read(block, 3L * ALIGNMENT + block.position()) > 0);
@@ -1989,6 +2047,8 @@ class ParallelBlockWalCorrectnessTest {
             var batch = assertThrows(WalCorruptionException.class, () -> wal.readBatch(List.of(first, first)));
             assertTrue(single.getMessage().contains("WAL checksum mismatch"));
             assertTrue(batch.getMessage().contains("WAL checksum mismatch"));
+            var ordered = assertThrows(WalCorruptionException.class, () -> wal.readBatch(List.of(first, last)));
+            assertTrue(ordered.getMessage().contains("WAL checksum mismatch"));
         }
     }
 

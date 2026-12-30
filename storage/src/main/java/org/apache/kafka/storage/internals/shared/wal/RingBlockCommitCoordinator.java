@@ -456,31 +456,72 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
     List<AlignedWalBlockCodec.Entry> readBatch(List<Long> offsets) throws IOException {
         Objects.requireNonNull(offsets, "offsets");
         if (offsets.isEmpty()) return List.of();
+        // Snapshot once outside the coordinator lock. Kafka ordering alone says nothing about WAL addresses.
+        long[] requested = new long[offsets.size()];
+        boolean ordered = true;
+        for (int i = 0; i < requested.length; i++) {
+            requested[i] = Objects.requireNonNull(offsets.get(i), "offset");
+            if (i > 0 && requested[i] <= requested[i - 1]) ordered = false;
+        }
+        var results = new AlignedWalBlockCodec.Entry[requested.length];
+        if (ordered) readOrdered(requested, results);
+        else readUnordered(requested, results);
+        return List.copyOf(Arrays.asList(results));
+    }
+
+    private Committed blockForOffset(long offset) throws IOException {
+        var candidate = committed.floorEntry(offset);
+        if (candidate == null || offset >= candidate.getValue().address().end())
+            throw new IOException("Unknown WAL location");
+        return candidate.getValue();
+    }
+
+    private void readOrdered(long[] offsets, AlignedWalBlockCodec.Entry[] results) throws IOException {
+        Committed[] blocks = new Committed[offsets.length];
+        int[] ends = new int[offsets.length];
+        int count = 0;
+        synchronized (lock) {
+            checkOpen();
+            int next = 0;
+            while (next < offsets.length) {
+                Committed block = blockForOffset(offsets[next]);
+                blocks[count] = block;
+                long end = block.address().end();
+                do {
+                    next++;
+                } while (next < offsets.length && offsets[next] < end);
+                ends[count++] = next;
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            int from = i == 0 ? 0 : ends[i - 1];
+            int to = ends[i];
+            readSelectedBlock(blocks[i], decoded -> {
+                int cursor = from;
+                for (var group : decoded.groups()) {
+                    for (var entry : group.records()) {
+                        if (entry.walOffset() != offsets[cursor]) continue;
+                        results[cursor++] = copySelectedEntry(entry);
+                        if (cursor == to) return;
+                    }
+                }
+                throw new IOException("Unknown WAL record");
+            });
+        }
+    }
+
+    private void readUnordered(long[] offsets, AlignedWalBlockCodec.Entry[] results) throws IOException {
         Map<Committed, Map<Long, List<Integer>>> blocks = new LinkedHashMap<>();
         synchronized (lock) {
             checkOpen();
-            for (int i = 0; i < offsets.size(); i++) {
-                long offset = Objects.requireNonNull(offsets.get(i), "offset");
-                var candidate = committed.floorEntry(offset);
-                if (candidate == null || offset >= candidate.getValue().address().end())
-                    throw new IOException("Unknown WAL location");
-                blocks.computeIfAbsent(candidate.getValue(), ignored -> new HashMap<>())
+            for (int i = 0; i < offsets.length; i++) {
+                long offset = offsets[i];
+                blocks.computeIfAbsent(blockForOffset(offset), ignored -> new HashMap<>())
                     .computeIfAbsent(offset, ignored -> new ArrayList<>()).add(i);
             }
         }
-        AlignedWalBlockCodec.Entry[] results = new AlignedWalBlockCodec.Entry[offsets.size()];
         for (var block : blocks.entrySet()) {
-            BlockRingAllocator.Pin pin;
-            synchronized (lock) {
-                checkOpen();
-                Committed selected = block.getKey();
-                if (committed.get(selected.address().blockStart()) != selected)
-                    throw new IOException("WAL block was reclaimed during batch read");
-                pin = allocator.pin(selected.address());
-                activeReads++;
-            }
-            try (pin; ReadBuffer buffer = borrowReadBuffer(block.getKey().address())) {
-                var decoded = readBorrowedBlock(block.getKey().address(), buffer);
+            readSelectedBlock(block.getKey(), decoded -> {
                 int matched = 0;
                 for (var group : decoded.groups()) {
                     for (var entry : group.records()) {
@@ -493,14 +534,33 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                     }
                 }
                 if (matched != block.getValue().size()) throw new IOException("Unknown WAL record");
-            } finally {
-                synchronized (lock) {
-                    activeReads--;
-                    lock.notifyAll();
-                }
+            });
+        }
+    }
+
+    @FunctionalInterface
+    private interface BlockSelection {
+        void select(AlignedWalBlockCodec.DecodedBlock decoded) throws IOException;
+    }
+
+    private void readSelectedBlock(Committed selected, BlockSelection selection) throws IOException {
+        BlockRingAllocator.Pin pin;
+        synchronized (lock) {
+            checkOpen();
+            if (committed.get(selected.address().blockStart()) != selected)
+                throw new IOException("WAL block was reclaimed during batch read");
+            pin = allocator.pin(selected.address());
+            activeReads++;
+        }
+        try (pin; ReadBuffer buffer = borrowReadBuffer(selected.address())) {
+            // Decode and validate the entire block before matching. No borrowed DATA may outlive the pin.
+            selection.select(readBorrowedBlock(selected.address(), buffer));
+        } finally {
+            synchronized (lock) {
+                activeReads--;
+                lock.notifyAll();
             }
         }
-        return List.copyOf(Arrays.asList(results));
     }
 
     private AlignedWalBlockCodec.DecodedBlock readBlock(BlockRingAllocator.Address address)
