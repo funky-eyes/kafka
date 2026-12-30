@@ -36,7 +36,7 @@ Current verified implementation:
 - `SharedStorageConfiguration.DEFAULT_WAL_ENGINE = WalEngine.RING`, `SharedStorageWalFactory` selects `RingSharedWal` or `RotatingFileSharedWal`.
 - Both physical WAL implementations use `FileChannelWalIoBackend` by default.
 - `WalIoBackend.Handle.read/write/force` is a **synchronous** interface. `appendBatch()` returns `CompletableFuture` because the WAL has a background single-writer loop, batching, GROUP_COMMIT and a durability barrier, **not** because physical I/O uses Java `AsynchronousFileChannel`, Linux `libaio`, or `io_uring`.
-- The backend currently advertises `supportsDirectIo() == false`; page-cache-backed positional file I/O is the default. Preallocation capability is distinct from direct I/O or native asynchronous submission.
+- The default NIO backend uses page-cache-backed positional file I/O. Preallocation capability is distinct from direct I/O or native asynchronous submission.
 - There is **no kernel-native-AIO WAL backend**, no runtime `io_uring` selection and no asynchronous `force` completion API. The opt-in Java AIO adapter awaits each operation's completion to preserve the current durability contract. A new backend cannot safely be substituted by renaming a class.
 
 ## Relationship to open-source AutoMQ
@@ -45,7 +45,7 @@ The *design inspiration* is shared storage with WAL on the synchronous write pat
 
 Our deliberate difference is Kafka-native partition replication of the RecordBatch *into each Broker's WAL*, with Kafka ISR/HW and minISR controlling acknowledgement and failover, rather than inventing another independent replica quorum or WAL-certificate authority. A WAL-only failure/restart test with S3 offline is a required correctness gate, not an optimization benchmark.
 
-## Selectable Java disk backends (experimental AIO)
+## Selectable Java disk backends
 
 The physical backend is configurable without changing the WAL data format:
 
@@ -72,6 +72,21 @@ An unknown `bio` backend value is rejected at configuration parsing.
 AIO is opt-in until durability/crash-recovery parity and performance benchmarks
 have been verified on the target filesystem; never silently switch from a
 failed in-flight AIO group to NIO and claim a successful ACK.
+
+The experimental `direct` mode opens the WAL channel with Linux `O_DIRECT`.
+It requires the aligned `parallel-block` WAL and a filesystem that supports
+Direct I/O with 4 KiB-aligned transfers. A filesystem or platform that rejects
+the Direct I/O request causes startup to fail. The read cache continues to use
+ordinary buffered file I/O.
+
+```properties
+shared.storage.wal.engine=parallel-block
+shared.storage.wal.io.backend=direct
+```
+
+Direct I/O retains the data and checkpoint `force(false)` barriers, directory
+sync, and on-disk layout. A stopped broker can reopen the same parallel-block
+WAL with `nio` by changing only `shared.storage.wal.io.backend`.
 
 ## Batched positional submission foundation (Ring integrated; rotating-file pending)
 

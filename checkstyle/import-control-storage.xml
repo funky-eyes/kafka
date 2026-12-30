@@ -101,6 +101,10 @@
         <allow pkg="org.apache.kafka.test" />
         <allow pkg="com.github.benmanes.caffeine.cache" />
         <allow pkg="org.apache.kafka.coordinator.transaction"/>
+
+        <subpackage name="shared.wal">
+            <allow class="com.sun.nio.file.ExtendedOpenOption" />
+        </subpackage>
     </subpackage>
 
     <subpackage name="storage.log">

@@ -19,17 +19,21 @@ package org.apache.kafka.storage.internals.shared.kafka;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.storage.internals.log.StorageExtensionContext;
 import org.apache.kafka.storage.internals.shared.wal.CoordinatedRingWalAdapter;
+import org.apache.kafka.storage.internals.shared.wal.FileChannelWalIoBackend;
 import org.apache.kafka.storage.internals.shared.wal.SharedWal;
 import org.apache.kafka.storage.internals.shared.wal.WalCapacityExceededException;
 import org.apache.kafka.storage.internals.shared.wal.WalRecord;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -68,6 +72,64 @@ class ParallelBlockWalFactoryTest {
             wal.replay((record, location) -> sizes.add(record.payload().remaining()));
             assertEquals(List.of(128 * 1024), sizes);
         }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void directWalCanCreateAndReopenTheSameFileAsNio() throws Exception {
+        Path log = Files.createDirectory(temp.resolve("direct-log"));
+        Path walDir = temp.resolve("direct-wal");
+        var direct = configuration(log, walDir, Map.of(
+            SharedStorageConfiguration.WAL_ENGINE_CONFIG, "parallel-block",
+            SharedStorageConfiguration.WAL_IO_BACKEND_CONFIG, "direct"));
+        var nio = configuration(log, walDir, Map.of(SharedStorageConfiguration.WAL_ENGINE_CONFIG, "parallel-block"));
+        try (SharedWal wal = SharedStorageWalFactory.create(direct)) {
+            wal.append(WalRecord.data(1, 2, 0, 3, 0, 0, new byte[128 * 1024])).join();
+        }
+        assertEquals(CAPACITY, Files.size(SharedStorageWalFactory.ringWalPath(walDir)));
+        try (SharedWal wal = SharedStorageWalFactory.create(nio)) {
+            List<Long> offsets = new ArrayList<>();
+            wal.replay((record, location) -> offsets.add(record.firstOffset()));
+            assertEquals(List.of(0L), offsets);
+            wal.append(WalRecord.data(1, 2, 0, 3, 1, 1, new byte[]{42})).join();
+        }
+        try (SharedWal wal = SharedStorageWalFactory.create(direct)) {
+            List<Long> offsets = new ArrayList<>();
+            wal.replay((record, location) -> offsets.add(record.firstOffset()));
+            assertEquals(List.of(0L, 1L), offsets);
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void directIoHandlesChangingTransferSizesOnTheSameThread() throws Exception {
+        Path path = temp.resolve("direct-transfers.wal");
+        try (var handle = FileChannelWalIoBackend.direct().create(path)) {
+            handle.preallocate(2 * 1024 * 1024);
+            for (int i = 0; i < 100; i++) {
+                int length = (i % 16 + 1) * 4096;
+                ByteBuffer source = ByteBuffer.allocate(length);
+                source.putInt(0, i);
+                assertEquals(length, handle.write(source, 0));
+                ByteBuffer result = ByteBuffer.allocate(length);
+                assertEquals(length, handle.read(result, 0));
+                assertEquals(i, result.getInt(0));
+            }
+            handle.force();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ring", "rotating-file"})
+    void directWalRequiresParallelBlockLayout(String engine) throws Exception {
+        Path log = Files.createDirectory(temp.resolve("direct-log"));
+        Path walDir = temp.resolve("direct-wal");
+        var config = configuration(log, walDir, Map.of(
+            SharedStorageConfiguration.WAL_ENGINE_CONFIG, engine,
+            SharedStorageConfiguration.WAL_SEGMENT_BYTES_CONFIG, CAPACITY,
+            SharedStorageConfiguration.WAL_IO_BACKEND_CONFIG, "direct"));
+        assertThrows(IllegalArgumentException.class, () -> SharedStorageWalFactory.create(config));
+        assertEquals(false, Files.exists(walDir));
     }
 
     @Test

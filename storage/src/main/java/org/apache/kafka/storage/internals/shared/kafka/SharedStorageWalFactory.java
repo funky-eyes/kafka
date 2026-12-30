@@ -97,6 +97,13 @@ public final class SharedStorageWalFactory {
         return switch (config.walIoMode()) {
             case NIO -> new FileChannelWalIoBackend();
             case AIO -> new AsynchronousFileChannelWalIoBackend();
+            case DIRECT -> {
+                if (config.walEngine() != SharedStorageConfiguration.WalEngine.PARALLEL_BLOCK) {
+                    throw new IllegalArgumentException(SharedStorageConfiguration.WAL_IO_BACKEND_CONFIG + "=direct requires " +
+                        SharedStorageConfiguration.WAL_ENGINE_CONFIG + "=parallel-block");
+                }
+                yield FileChannelWalIoBackend.direct();
+            }
         };
     }
 

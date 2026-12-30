@@ -506,10 +506,11 @@ public final class SharedStorageConfiguration {
     private record OrphanConfiguration(long cleanupIntervalMs, long graceMs) {
     }
 
-    /** Physical WAL disk API, independent of Ring or rotating-file layout. */
+    /** Physical WAL disk API. Direct I/O requires the aligned parallel-block layout. */
     public enum WalIoMode {
         NIO("nio"),
-        AIO("aio");
+        AIO("aio"),
+        DIRECT("direct");
 
         private final String configValue;
 
@@ -532,7 +533,7 @@ public final class SharedStorageConfiguration {
                 }
             }
             throw new IllegalArgumentException(
-                "Invalid " + WAL_IO_BACKEND_CONFIG + ": " + value + "; expected nio or aio");
+                "Invalid " + WAL_IO_BACKEND_CONFIG + ": " + value + "; expected nio or aio or direct");
         }
     }
 

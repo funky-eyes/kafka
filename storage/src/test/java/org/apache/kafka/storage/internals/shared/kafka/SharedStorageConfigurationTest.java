@@ -145,7 +145,7 @@ class SharedStorageConfigurationTest {
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () ->
             SharedStorageConfiguration.from(context(Map.of(
                 SharedStorageConfiguration.WAL_IO_BACKEND_CONFIG, "bio"), logDir)));
-        assertTrue(error.getMessage().contains("expected nio or aio"));
+        assertTrue(error.getMessage().contains("expected nio or aio or direct"));
     }
 
     @Test
