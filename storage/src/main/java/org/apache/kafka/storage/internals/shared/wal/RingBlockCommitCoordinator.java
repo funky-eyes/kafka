@@ -224,10 +224,24 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
 
     ParallelRingBlockWriter.OpenSubmission reserveOpen(int length) throws IOException {
         synchronized (lock) {
-            checkHealthy();
-            if (rebasing) throw new ParallelRingBlockWriter.BusyException("Empty ring rebase in progress");
+            awaitRebaseLocked();
             return writer.reserveOpen(length);
         }
+    }
+
+    // The ring is empty. Returning a capacity error here can send an earlier
+    // batch back to the producer for retry while a later batch is admitted.
+    // Only the checkpoint worker can finish the rebase; it needs no admission lock.
+    private void awaitRebaseLocked() throws IOException {
+        while (rebasing && !closing && failure == null) {
+            try {
+                lock.wait();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ParallelRingBlockWriter.BusyException("Interrupted waiting for empty ring rebase");
+            }
+        }
+        checkOpen();
     }
 
     /** Fast failure check for a group fitting in already-reserved space. */
@@ -262,11 +276,11 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         List<List<WalRecord>> groups = prepared.groups();
         int length = prepared.length();
         synchronized (lock) {
-            if (closing || failure != null)
-                return CompletableFuture.failedFuture(
-                        new IOException("Ring coordinator fenced or closed", failure));
-            if (rebasing)
-                return CompletableFuture.failedFuture(new ParallelRingBlockWriter.BusyException("Empty ring rebase in progress"));
+            try {
+                awaitRebaseLocked();
+            } catch (IOException e) {
+                return CompletableFuture.failedFuture(e);
+            }
             long after = Math.addExact(nextGroup, groups.size());
             List<AlignedWalBlockCodec.Group> encoded = new ArrayList<>();
             long id = nextGroup;
@@ -724,6 +738,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                     allocator.emptyRebaseCheckpointForced(rebase);
                     committedTail = rebase;
                     rebasing = false;
+                    lock.notifyAll();
                 }
             }
             done.complete(released);
@@ -799,6 +814,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
     private void fenceLocked(Throwable error) {
         if (failure != null) return;
         failure = error;
+        lock.notifyAll();
         allocator.fence();
         if (sharedBarriers) writer.failUnforced(error);
         List<Pending> failed = new ArrayList<>(pending.values());
@@ -812,6 +828,7 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         boolean interrupted = false;
         synchronized (lock) {
             closing = true;
+            lock.notifyAll();
             while (activeReads != 0 || reclaiming) {
                 try {
                     lock.wait();

@@ -17,12 +17,14 @@
 package org.apache.kafka.storage.internals.shared.kafka;
 
 import org.apache.kafka.common.compress.Compression;
+import org.apache.kafka.common.network.TransferableChannel;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.record.internal.SimpleRecord;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.storage.internals.epoch.LeaderEpochFileCache;
 import org.apache.kafka.storage.internals.log.FetchDataInfo;
 import org.apache.kafka.storage.internals.log.LogConfig;
+import org.apache.kafka.storage.internals.log.LogFileUtils;
 import org.apache.kafka.storage.internals.log.ProducerStateManager;
 import org.apache.kafka.storage.internals.shared.SharedStorageEngine;
 import org.apache.kafka.storage.internals.shared.metadata.OffsetRange;
@@ -38,6 +40,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 
 import java.io.File;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -51,6 +54,7 @@ import java.util.zip.CRC32C;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SharedLogSegmentRemoteRecoveryTest {
@@ -274,6 +278,63 @@ class SharedLogSegmentRemoteRecoveryTest {
             assertEquals(revisionAfterReplay, engine.remoteIndex().revision(PARTITION),
                 "Replaying identical authoritative metadata must not force another rematerialization");
             afterMetadataReplay.close();
+        }
+    }
+
+    @Test
+    void replayConsumesOneBatchBeforeLoadingTheNextAndDoesNotSkipTheTail() throws Exception {
+        var storage = Mockito.mock(SharedStorageEngine.class);
+        var first = records(0L, 3, 100L, "a", "b");
+        var second = records(2L, 4, 200L, "c", "d");
+        var descriptors = List.of(
+            new SharedStorageEngine.StoredBatchMetadata(0, 1, 3, first.sizeInBytes(), false),
+            new SharedStorageEngine.StoredBatchMetadata(2, 3, 4, second.sizeInBytes(), true)
+        );
+        Mockito.when(storage.storedBatches(PARTITION, 0, Long.MAX_VALUE)).thenReturn(descriptors);
+        Mockito.when(storage.readBatchBytes(PARTITION, 0)).thenReturn(Optional.of(first.buffer()));
+        Mockito.when(storage.readBatchBytes(PARTITION, 2)).thenReturn(Optional.of(second.buffer()));
+        var dir = Files.createDirectory(tempDir.resolve("streaming-0")).toFile();
+        Files.createFile(LogFileUtils.logFile(dir, 0, "").toPath());
+        try (var segment = SharedLogSegment.open(dir, 0, new LogConfig(new Properties()), new MockTime(),
+            storage, PARTITION, true, "")) {
+            var producers = Mockito.mock(ProducerStateManager.class);
+            var epochs = Mockito.mock(LeaderEpochFileCache.class);
+            Mockito.clearInvocations(storage);
+            segment.recover(producers, epochs);
+            var order = Mockito.inOrder(storage, producers);
+            order.verify(storage).readBatchBytes(PARTITION, 0);
+            order.verify(producers).updateMapEndOffset(2);
+            order.verify(storage).readBatchBytes(PARTITION, 2);
+            order.verify(producers).updateMapEndOffset(4);
+            Mockito.verify(epochs).assign(3, 0);
+            Mockito.verify(epochs).assign(4, 2);
+
+            Mockito.clearInvocations(storage);
+            var scan = segment.read(0, Integer.MAX_VALUE, segment.size()).records;
+            assertEquals(first.sizeInBytes() + second.sizeInBytes(), scan.sizeInBytes());
+            var iterator = scan.batchIterator();
+            Mockito.verifyNoInteractions(storage);
+            assertEquals(0, iterator.next().baseOffset());
+            Mockito.verify(storage, Mockito.never()).readBatchBytes(PARTITION, 2);
+            assertEquals(3, iterator.next().lastOffset());
+            assertFalse(iterator.hasNext());
+            assertEquals(2, scan.slice(first.sizeInBytes(), Integer.MAX_VALUE).batchIterator().next().baseOffset());
+            assertEquals(1, segment.read(1, Integer.MAX_VALUE, segment.size() - 1L).records.lastBatch().orElseThrow().lastOffset());
+            assertEquals(0, segment.read(2, Integer.MAX_VALUE, segment.size() - 1L).records.sizeInBytes());
+
+            var channel = Mockito.mock(TransferableChannel.class);
+            var bytes = ByteBuffer.allocate(scan.sizeInBytes());
+            Mockito.when(channel.write(Mockito.any(ByteBuffer.class))).thenAnswer(call -> {
+                ByteBuffer src = call.getArgument(0);
+                int count = Math.min(13, src.remaining());
+                bytes.put(src.slice(src.position(), count));
+                src.position(src.position() + count);
+                return count;
+            });
+            while (bytes.hasRemaining()) assertTrue(scan.writeTo(channel, bytes.position(), bytes.remaining()) > 0);
+            assertEquals(ByteBuffer.allocate(bytes.capacity()).put(first.buffer()).put(second.buffer()).flip(), bytes.flip());
+            Mockito.when(storage.readBatchBytes(PARTITION, 2)).thenReturn(Optional.empty());
+            assertThrows(UncheckedIOException.class, scan::lastBatch);
         }
     }
 

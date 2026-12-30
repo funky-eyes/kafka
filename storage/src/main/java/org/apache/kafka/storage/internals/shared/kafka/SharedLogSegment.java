@@ -16,11 +16,15 @@
  */
 package org.apache.kafka.storage.internals.shared.kafka;
 
+import org.apache.kafka.common.network.TransferableChannel;
 import org.apache.kafka.common.record.TimestampType;
+import org.apache.kafka.common.record.internal.AbstractRecords;
 import org.apache.kafka.common.record.internal.FileRecords;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.record.internal.Record;
 import org.apache.kafka.common.record.internal.RecordBatch;
+import org.apache.kafka.common.record.internal.Records;
+import org.apache.kafka.common.utils.AbstractIterator;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.storage.internals.epoch.LeaderEpochFileCache;
 import org.apache.kafka.storage.internals.log.AppendOrigin;
@@ -47,6 +51,7 @@ import org.apache.kafka.storage.internals.shared.wal.WalLocation;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -409,6 +414,93 @@ public final class SharedLogSegment extends LogSegment {
     }
 
     @Override
+    public FetchDataInfo read(long startOffset, int maxSize, long maxPosition) throws IOException {
+        // Producer-state rebuild requests the entire segment in one call and iterates batches.
+        // Limiting the result to a Fetch-sized prefix would silently skip the rest of the segment.
+        if (maxSize != Integer.MAX_VALUE) return super.read(startOffset, maxSize, maxPosition);
+        BatchMetadata start = findBatch(startOffset);
+        if (start == null) return null;
+        List<BatchMetadata> entries = new ArrayList<>();
+        int end = start.virtualPosition;
+        for (BatchMetadata entry : batches.tailMap(start.firstOffset, true).values()) {
+            if ((long) entry.virtualPosition + entry.sizeInBytes > maxPosition) break;
+            entries.add(entry);
+            end = Math.addExact(entry.virtualPosition, entry.sizeInBytes);
+        }
+        Records records = entries.isEmpty() ? MemoryRecords.EMPTY :
+            new SharedRecoveryRecords(entries, start.virtualPosition, end);
+        return new FetchDataInfo(offsetMetadata(start), records);
+    }
+
+    private final class SharedRecoveryRecords extends AbstractRecords {
+        private final List<BatchMetadata> entries;
+        private final int start;
+        private final int end;
+
+        private SharedRecoveryRecords(List<BatchMetadata> entries, int start, int end) {
+            this.entries = entries;
+            this.start = start;
+            this.end = end;
+        }
+
+        @Override
+        public int sizeInBytes() {
+            return end - start;
+        }
+
+        @Override
+        public Iterable<RecordBatch> batches() {
+            return this::batchIterator;
+        }
+
+        @Override
+        public AbstractIterator<RecordBatch> batchIterator() {
+            return new AbstractIterator<>() {
+                private final Iterator<BatchMetadata> iterator = entries.iterator();
+
+                @Override
+                protected RecordBatch makeNext() {
+                    while (iterator.hasNext()) {
+                        BatchMetadata entry = iterator.next();
+                        if (entry.virtualPosition < start) continue;
+                        if (entry.virtualPosition + entry.sizeInBytes > end) break;
+                        try {
+                            return load(entry).batch();
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException(failure);
+                        }
+                    }
+                    return allDone();
+                }
+            };
+        }
+
+        @Override
+        public Records slice(int position, int size) {
+            Objects.checkFromIndexSize(position, 0, sizeInBytes());
+            if (size < 0) throw new IllegalArgumentException("Negative slice length");
+            int from = start + position;
+            return new SharedRecoveryRecords(entries, from, from + Math.min(size, end - from));
+        }
+
+        @Override
+        public int writeTo(TransferableChannel channel, int position, int length) throws IOException {
+            Objects.checkFromIndexSize(position, length, sizeInBytes());
+            if (length == 0) return 0;
+            for (BatchMetadata entry : entries) {
+                int skip = start + position - entry.virtualPosition;
+                if (skip >= entry.sizeInBytes) continue;
+                return load(entry).records().writeTo(channel, skip, Math.min(length, entry.sizeInBytes - skip));
+            }
+            throw new IOException("Missing shared recovery batch at position " + (start + position));
+        }
+
+        private DecodedBatch load(BatchMetadata entry) throws IOException {
+            return readStoredRecords(entry.firstOffset, entry.lastOffset, entry.leaderEpoch, entry.sizeInBytes);
+        }
+    }
+
+    @Override
     public FetchDataInfo read(
         long startOffset,
         int maxSize,
@@ -555,16 +647,17 @@ public final class SharedLogSegment extends LogSegment {
         txnIndex().reset();
         int lastIndexPosition = 0;
         TimestampOffset recoveredMaxTimestamp = TimestampOffset.UNKNOWN;
-        for (StoredBatch recovered : readStoredBatches(
+        for (var stored : storage.storedBatches(
+            partition,
             baseOffset(),
             nextLogicalSegmentBaseOffset(log().file().getParentFile())
         )) {
-            RecordBatch batch = recovered.batch();
-            BatchMetadata metadata = batches.get(recovered.metadata().firstOffset());
+            BatchMetadata metadata = batches.get(stored.firstOffset());
             if (metadata == null) {
                 throw new IOException(
-                    "Missing recovered shared batch metadata at offset " + recovered.metadata().firstOffset());
+                    "Missing recovered shared batch metadata at offset " + stored.firstOffset());
             }
+            RecordBatch batch = readStoredBatch(stored);
             if (metadata.maxTimestamp > recoveredMaxTimestamp.timestamp()) {
                 recoveredMaxTimestamp = new TimestampOffset(metadata.maxTimestamp, metadata.lastOffset);
             }
@@ -663,14 +756,13 @@ public final class SharedLogSegment extends LogSegment {
     private void restoreLogicalMetadata(File dir) throws IOException {
         long endOffsetExclusive = nextLogicalSegmentBaseOffset(dir);
         int position = 0;
-        for (StoredBatch recovered : readStoredBatches(baseOffset(), endOffsetExclusive)) {
-            SharedStorageEngine.StoredBatchMetadata stored = recovered.metadata();
+        for (var stored : storage.storedBatches(partition, baseOffset(), endOffsetExclusive)) {
             if (stored.firstOffset() < baseOffset() || stored.lastOffset() >= endOffsetExclusive) {
                 throw new IOException(
                     "Stored batch crosses shared logical segment boundary: base=" + baseOffset() +
                         ", end=" + endOffsetExclusive + ", batch=" + stored);
             }
-            RecordBatch batch = recovered.batch();
+            RecordBatch batch = readStoredBatch(stored);
             BatchMetadata metadata = new BatchMetadata(
                 stored.firstOffset(),
                 stored.lastOffset(),
@@ -691,48 +783,38 @@ public final class SharedLogSegment extends LogSegment {
         }
     }
 
-    private List<StoredBatch> readStoredBatches(long startOffset, long endOffsetExclusive) throws IOException {
-        List<SharedStorageEngine.StoredBatchMetadata> stored =
-            storage.storedBatches(partition, startOffset, endOffsetExclusive);
-        if (stored.isEmpty()) {
-            return List.of();
-        }
-        List<StoredBatch> result = new ArrayList<>(stored.size());
-        for (SharedStorageEngine.StoredBatchMetadata metadata : stored) {
-            ByteBuffer bytes = storage.readBatchBytes(partition, metadata.firstOffset())
-                .orElseThrow(() -> new IOException(
-                    "Shared batch payload is unavailable from both WAL and object storage at offset " +
-                        metadata.firstOffset()));
-            result.add(decodeStoredBatch(metadata, bytes));
-        }
-        return List.copyOf(result);
+    // A RecordBatch retains its backing payload (possibly a whole remote block).
+    // Keep only descriptors across iterations, never a collection of decoded batches.
+    private record DecodedBatch(MemoryRecords records, RecordBatch batch) { }
+
+    private RecordBatch readStoredBatch(SharedStorageEngine.StoredBatchMetadata metadata) throws IOException {
+        return readStoredRecords(metadata.firstOffset(), metadata.lastOffset(), metadata.leaderEpoch(),
+            metadata.payloadLength()).batch();
     }
 
-    private static StoredBatch decodeStoredBatch(
-        SharedStorageEngine.StoredBatchMetadata metadata,
-        ByteBuffer payload
-    ) throws IOException {
-        if (payload.remaining() != metadata.payloadLength()) {
+    private DecodedBatch readStoredRecords(long firstOffset, long lastOffset, int leaderEpoch, int size) throws IOException {
+        ByteBuffer payload = storage.readBatchBytes(partition, firstOffset)
+            .orElseThrow(() -> new IOException(
+                "Shared batch payload is unavailable from both WAL and object storage at offset " + firstOffset));
+        if (payload.remaining() != size) {
             throw new IOException(
-                "Shared batch payload length mismatch: metadata=" + metadata + ", actual=" + payload.remaining());
+                "Shared batch payload length mismatch at " + firstOffset + ": expected=" + size + ", actual=" + payload.remaining());
         }
-        MemoryRecords records = MemoryRecords.readableRecords(payload);
+        MemoryRecords records = MemoryRecords.readableRecords(payload.slice());
         Iterator<? extends RecordBatch> iterator = records.batches().iterator();
         if (!iterator.hasNext()) {
-            throw new IOException("Shared DATA entry contains no Kafka RecordBatch at " + metadata);
+            throw new IOException("Shared DATA entry contains no Kafka RecordBatch at " + firstOffset);
         }
         RecordBatch batch = iterator.next();
         if (iterator.hasNext()) {
-            throw new IOException("Shared DATA entry contains multiple Kafka RecordBatches at " + metadata);
+            throw new IOException("Shared DATA entry contains multiple Kafka RecordBatches at " + firstOffset);
         }
         batch.ensureValid();
-        if (batch.sizeInBytes() != metadata.payloadLength() ||
-            batch.baseOffset() != metadata.firstOffset() ||
-            batch.lastOffset() != metadata.lastOffset() ||
-            batch.partitionLeaderEpoch() != metadata.leaderEpoch()) {
-            throw new IOException("Shared Kafka RecordBatch metadata mismatch at " + metadata);
+        if (batch.sizeInBytes() != size || batch.baseOffset() != firstOffset ||
+            batch.lastOffset() != lastOffset || batch.partitionLeaderEpoch() != leaderEpoch) {
+            throw new IOException("Shared Kafka RecordBatch metadata mismatch at " + firstOffset);
         }
-        return new StoredBatch(metadata, batch);
+        return new DecodedBatch(records, batch);
     }
 
     private long nextLogicalSegmentBaseOffset(File dir) throws IOException {
@@ -829,9 +911,6 @@ public final class SharedLogSegment extends LogSegment {
     }
 
     private record ReadWindow(int maxBytes, boolean firstEntryIncomplete) {
-    }
-
-    private record StoredBatch(SharedStorageEngine.StoredBatchMetadata metadata, RecordBatch batch) {
     }
 
     private record BatchMetadata(

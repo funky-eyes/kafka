@@ -2117,6 +2117,52 @@ class ParallelBlockWalCorrectnessTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void admissionWaitsForEmptyRingRebaseAndHonorsFailure(boolean fail) throws Exception {
+        Path path = dir.resolve("rebase-admission-" + fail);
+        var executor = Executors.newFixedThreadPool(2);
+        try (var backend = new CountingBackend(false);
+             var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(path, backend, CAPACITY, ALIGNMENT, 0, 8,
+                 8L * ALIGNMENT)) {
+            wal.append(record(0, 1)).get(10, TimeUnit.SECONDS);
+            backend.gateBankWrites = true;
+            backend.countForces.set(true);
+            backend.failAtForce = fail ? 2 : 0;
+            // Let advanceHead finish, but hold the first slot of rebaseEmpty.
+            backend.releaseFirstBank.countDown();
+            var reclaim = executor.submit(() -> wal.reclaim((record, location) -> true, ALIGNMENT));
+            try {
+                assertTrue(backend.secondBankEntered.await(10, TimeUnit.SECONDS));
+                var started = new CountDownLatch(1);
+                var append = executor.submit(() -> {
+                    started.countDown();
+                    return wal.append(record(1, 1));
+                });
+                assertTrue(started.await(10, TimeUnit.SECONDS));
+                assertThrows(TimeoutException.class, () -> append.get(100, TimeUnit.MILLISECONDS));
+                backend.releaseSecondBank.countDown();
+                if (fail) {
+                    assertThrows(ExecutionException.class, () -> reclaim.get(10, TimeUnit.SECONDS));
+                    var result = append.get(10, TimeUnit.SECONDS);
+                    assertThrows(ExecutionException.class, () -> result.get(10, TimeUnit.SECONDS));
+                    assertTrue(wal.append(record(2, 1)).isCompletedExceptionally());
+                } else {
+                    assertEquals(ALIGNMENT, reclaim.get(10, TimeUnit.SECONDS));
+                    append.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
+                    wal.append(record(2, 1)).get(10, TimeUnit.SECONDS);
+                    List<Long> replay = new ArrayList<>();
+                    wal.replay((record, location) -> replay.add(record.firstOffset()));
+                    assertEquals(List.of(1L, 2L), replay);
+                }
+            } finally {
+                backend.releaseSecondBank.countDown();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void fullyReclaimedRingCanDurablyReuseItsEntireCapacity(boolean aio) throws Exception {
         Path path = dir.resolve("rebase-" + aio);
         try (WalIoBackend backend = backend(aio);
