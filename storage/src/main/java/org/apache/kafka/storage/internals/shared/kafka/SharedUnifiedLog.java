@@ -103,15 +103,21 @@ public final class SharedUnifiedLog extends UnifiedLog {
         Objects.requireNonNull(experimentalAsyncSettings, "async settings").recordEarlyAckAdmission().run();
     }
 
-    /** Only non-transactional records without producer state use the experimental pipeline. */
     public boolean allowsExperimentalAsyncAppend(MemoryRecords records) {
+        return allowsExperimentalAsyncAppend(records, false);
+    }
+
+    /** Idempotent batches may use the pipeline when the response waits for durable confirmation. */
+    public boolean allowsExperimentalAsyncAppend(MemoryRecords records, boolean allowIdempotent) {
         if (experimentalAsyncSettings == null) return false;
         try {
             var batches = records.batches().iterator();
             if (!batches.hasNext()) return false;
             while (batches.hasNext()) {
                 RecordBatch batch = batches.next();
-                if (batch.hasProducerId() || batch.isTransactional() || batch.isControlBatch()) return false;
+                if (batch.isTransactional() || batch.isControlBatch() || (batch.hasProducerId() && !allowIdempotent)) {
+                    return false;
+                }
             }
             return true;
         } catch (RuntimeException invalidRecords) {

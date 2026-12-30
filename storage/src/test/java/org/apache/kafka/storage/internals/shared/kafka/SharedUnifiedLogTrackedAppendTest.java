@@ -44,6 +44,8 @@ import org.apache.kafka.storage.log.metrics.BrokerTopicStats;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -825,9 +827,10 @@ class SharedUnifiedLogTrackedAppendTest {
         }
     }
 
-    @Test
-    void duplicateIdempotentRetryWaitsForTheOriginalDurability() throws Exception {
-        var backend = new TrackedWalTestBackend(false, 0);
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void duplicateIdempotentRetryWaitsForTheOriginalDurability(int failingForce) throws Exception {
+        var backend = new TrackedWalTestBackend(false, failingForce);
         Uuid topicId = Uuid.randomUuid();
         var partition = new SharedPartitionId(topicId.getMostSignificantBits(), topicId.getLeastSignificantBits(), 0);
         MockTime time = new MockTime();
@@ -840,27 +843,42 @@ class SharedUnifiedLogTrackedAppendTest {
                 600000, new LogDirFailureChannel(10), true, Optional.of(topicId), new ConcurrentHashMap<>(),
                 false, LogOffsetsListener.NO_OP_OFFSETS_LISTENER);
             SharedUnifiedLog log = (SharedUnifiedLog) new SharedUnifiedLogFactory(engine).create(context);
-            var tracker = new PartitionDurableOffsetTracker(1L, log.logEndOffset(), Runnable::run, 8, 8192L);
+            log.enableExperimentalAsyncAppend(partition, 8, 8192L);
+            assertFalse(log.allowsExperimentalAsyncAppend(idempotentRecords()));
+            assertTrue(log.allowsExperimentalAsyncAppend(idempotentRecords(), true));
+            assertFalse(log.allowsExperimentalAsyncAppend(
+                MemoryRecords.withTransactionalRecords(Compression.NONE, 42L, (short) 0, 0,
+                    new SimpleRecord(1L, new byte[24])), true));
             try {
                 backend.arm();
-                var first = log.appendAsLeaderTracked(idempotentRecords(), 3, AppendOrigin.CLIENT, RequestLocal.noCaching(),
-                    VerificationGuard.SENTINEL, (short) 0, partition, tracker, 1L);
+                var first = log.submitAsLeader(idempotentRecords(), 3, AppendOrigin.CLIENT, RequestLocal.noCaching(),
+                    VerificationGuard.SENTINEL, (short) 0);
                 assertTrue(backend.forceEntered.await(10, TimeUnit.SECONDS));
-                var duplicate = log.appendAsLeaderTracked(idempotentRecords(), 3, AppendOrigin.CLIENT, RequestLocal.noCaching(),
-                    VerificationGuard.SENTINEL, (short) 0, partition, tracker, 1L);
-                assertEquals(0L, first.info().firstOffset());
-                assertEquals(0L, duplicate.info().firstOffset());
+                var duplicate = log.submitAsLeader(idempotentRecords(), 3, AppendOrigin.CLIENT, RequestLocal.noCaching(),
+                    VerificationGuard.SENTINEL, (short) 0);
+                assertEquals(0L, first.admitted().get(10, TimeUnit.SECONDS).firstOffset());
                 assertEquals(1L, log.experimentalReservedEndOffset());
                 assertEquals(0L, log.logEndOffset());
-                assertFalse(first.confirmation().isDone());
-                assertFalse(duplicate.confirmation().isDone());
+                assertFalse(first.confirmed().isDone());
+                assertFalse(duplicate.confirmed().isDone());
                 backend.forceRelease.countDown();
-                first.confirmation().get(10, TimeUnit.SECONDS);
-                duplicate.confirmation().get(10, TimeUnit.SECONDS);
-                assertEquals(1L, wal.durabilityStats().durableAppendGroupCount());
+                if (failingForce == 0) {
+                    first.confirmed().get(10, TimeUnit.SECONDS);
+                    assertEquals(0L, duplicate.confirmed().get(10, TimeUnit.SECONDS).firstOffset());
+                    assertEquals(1L, wal.durabilityStats().durableAppendGroupCount());
+                } else {
+                    assertThrows(ExecutionException.class, () -> first.confirmed().get(10, TimeUnit.SECONDS));
+                    assertThrows(ExecutionException.class, () -> duplicate.confirmed().get(10, TimeUnit.SECONDS));
+                    assertEquals(0L, log.logEndOffset());
+                }
             } finally {
                 backend.forceRelease.countDown();
-                log.close();
+                if (failingForce == 0) {
+                    log.close();
+                } else {
+                    assertThrows(KafkaStorageException.class, log::close);
+                    assertTrue(log.latestProducerSnapshotOffset().orElse(0L) <= 0L);
+                }
             }
         } finally {
             backend.forceRelease.countDown();
