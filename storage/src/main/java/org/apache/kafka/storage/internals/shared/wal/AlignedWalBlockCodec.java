@@ -35,10 +35,12 @@ final class AlignedWalBlockCodec {
     // Only the fixed ring writer pool borrows these buffers. Keep them separate from the
     // backend's I/O scratch space: a wrap marker may be written after encoding the block.
     private static final int WRITE_ALIGNMENT = 4096;
-    private static final int WRITE_BUFFER_BYTES = 1024 * 1024;
+    // Leave room for a full 1 MiB of batches, another 64 KiB and a page of framing.
+    // This limits retained memory only. Admission and the on-disk block size are independent.
+    static final int MAX_REUSABLE_BLOCK_BYTES = 1024 * 1024 + 64 * 1024 + WRITE_ALIGNMENT;
     private static final byte[] ZERO_PADDING = new byte[WRITE_ALIGNMENT];
     private static final ThreadLocal<ByteBuffer> WRITE_BUFFER = ThreadLocal.withInitial(() ->
-        ByteBuffer.allocateDirect(WRITE_BUFFER_BYTES + WRITE_ALIGNMENT - 1).alignedSlice(WRITE_ALIGNMENT));
+        ByteBuffer.allocateDirect(MAX_REUSABLE_BLOCK_BYTES + WRITE_ALIGNMENT - 1).alignedSlice(WRITE_ALIGNMENT));
 
     private AlignedWalBlockCodec() { }
 
@@ -105,7 +107,7 @@ final class AlignedWalBlockCodec {
         if (rounded > MAX_BLOCK_BYTES || offset > Long.MAX_VALUE - rounded)
             throw new IllegalArgumentException("block exceeds supported size or address range");
         int length = Math.toIntExact(rounded);
-        boolean reuse = borrowBuffer && alignment == WRITE_ALIGNMENT && length <= WRITE_BUFFER_BYTES;
+        boolean reuse = borrowBuffer && alignment == WRITE_ALIGNMENT && length <= MAX_REUSABLE_BLOCK_BYTES;
         ByteBuffer output = reuse ? WRITE_BUFFER.get().slice(0, length) : ByteBuffer.allocate(length);
         output.order(ByteOrder.BIG_ENDIAN);
         output.putInt(MAGIC).putInt(VERSION).putInt(length).putInt(Math.toIntExact(payload));

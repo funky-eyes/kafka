@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Experimental block-level coordinator for the opt-in SharedWal implementation. */
 final class RingBlockCommitCoordinator implements AutoCloseable {
     private static final int MAX_RECLAIM_BLOCKS = 64;
-    private static final int MAX_REUSABLE_READ_BYTES = 1024 * 1024;
+    private static final int MAX_REUSABLE_READ_BYTES = AlignedWalBlockCodec.MAX_REUSABLE_BLOCK_BYTES;
 
     private static final class ReadBuffer implements AutoCloseable {
         private final AtomicBoolean busy = new AtomicBoolean();

@@ -70,9 +70,29 @@ class AlignedWalBlockCodecTest {
     }
 
     @Test
+    void reusableWritesCoverFramingAcrossTheOneMiBBoundary() throws Exception {
+        int overhead = AlignedWalBlockCodec.HEADER_BYTES + 2 * WalRecordCodec.HEADER_BYTES;
+        int limit = (1024 + 68) * 1024;
+        for (int size : new int[] {limit - overhead, 1024 * 1024, 1024 * 1024 - overhead + 1}) {
+            byte[] data = new byte[size];
+            Arrays.fill(data, (byte) 0x53);
+            var groups = List.of(new AlignedWalBlockCodec.Group(1, List.of(
+                WalRecord.data(1, 2, 0, 0, 0, 0, data))));
+            var encoded = AlignedWalBlockCodec.encodeForWrite(0, 3, 4, ALIGNMENT, groups);
+            assertTrue(encoded.bytes().isDirect());
+            assertEquals(0, encoded.bytes().alignmentOffset(0, ALIGNMENT));
+            assertEquals(AlignedWalBlockCodec.encode(0, 3, 4, ALIGNMENT, groups), encoded.bytes());
+            var decoded = AlignedWalBlockCodec.decode(encoded.bytes(), 0, 3, 4, ALIGNMENT);
+            assertEquals(ByteBuffer.wrap(data), decoded.groups().get(0).records().get(0).record().payload());
+        }
+    }
+
+    @Test
     void oversizedBlocksFallBackToOwnedStorage() {
+        int overhead = AlignedWalBlockCodec.HEADER_BYTES + 2 * WalRecordCodec.HEADER_BYTES;
+        int payload = (1024 + 68) * 1024 - overhead + 1;
         var large = List.of(new AlignedWalBlockCodec.Group(1, List.of(
-            WalRecord.data(1, 2, 0, 0, 0, 0, new byte[1024 * 1024]))));
+            WalRecord.data(1, 2, 0, 0, 0, 0, new byte[payload]))));
         var encoded = AlignedWalBlockCodec.encodeForWrite(0, 3, 4, ALIGNMENT, large);
         assertFalse(encoded.bytes().isDirect());
         assertEquals(AlignedWalBlockCodec.encode(0, 3, 4, ALIGNMENT, large), encoded.bytes());

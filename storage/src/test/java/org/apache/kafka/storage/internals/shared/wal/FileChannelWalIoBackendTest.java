@@ -140,11 +140,50 @@ class FileChannelWalIoBackendTest {
         }
     }
 
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void alignedTransfersSplitAtOneMiBAndRestoreTheCallerLimit() throws Exception {
+        int page = 4096;
+        int chunk = 1024 * 1024;
+        int bytes = chunk + 17 * page;
+        var source = ByteBuffer.allocateDirect(bytes + 2 * page).alignedSlice(page);
+        source.putInt(page, 41).putInt(page + chunk, 42).putInt(page + bytes - 4, 43);
+        var src = source.asReadOnlyBuffer().position(page).limit(page + bytes);
+        var dst = ByteBuffer.allocateDirect(bytes + 2 * page).alignedSlice(page).position(page).limit(page + bytes);
+        var handle = FileChannelWalIoBackend.direct().create(tempDir.resolve("large-direct"));
+        try (handle) {
+            handle.preallocate(bytes);
+            assertThrows(IOException.class, () -> handle.write(src.duplicate().limit(src.limit() - 1), 0));
+            assertThrows(IOException.class, () -> handle.read(dst.duplicate().limit(dst.limit() - 1), 0));
+            assertEquals(chunk, handle.write(src, 0));
+            assertEquals(page + chunk, src.position());
+            assertEquals(page + bytes, src.limit());
+            assertEquals(bytes - chunk, handle.write(src, chunk));
+            handle.force();
+            assertEquals(chunk, handle.read(dst, 0));
+            assertEquals(page + chunk, dst.position());
+            assertEquals(page + bytes, dst.limit());
+            assertEquals(bytes - chunk, handle.read(dst, chunk));
+            assertFalse(src.hasRemaining());
+            assertFalse(dst.hasRemaining());
+            assertEquals(src.position(page), dst.position(page));
+            assertEquals(-1, handle.read(dst, bytes));
+            assertEquals(page, dst.position());
+            assertEquals(page + bytes, dst.limit());
+        }
+        assertThrows(ClosedChannelException.class, () -> handle.read(dst, 0));
+        assertThrows(ClosedChannelException.class, () -> handle.write(src, 0));
+        assertEquals(page, dst.position());
+        assertEquals(page, src.position());
+        assertEquals(page + bytes, dst.limit());
+        assertEquals(page + bytes, src.limit());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void remoteReclaimReusesAlignedReads(boolean aligned) throws Exception {
         int page = 4096;
-        int limit = 1024 * 1024;
+        int limit = (1024 + 68) * 1024;
         int capacity = limit + 5 * page;
         long start = CoordinatedRingWalAdapter.BANKED_METADATA_BYTES;
         try (var backend = new FileChannelWalIoBackend(); var io = backend.create(tempDir.resolve("reclaim"))) {
@@ -228,7 +267,7 @@ class FileChannelWalIoBackendTest {
     @ValueSource(ints = {0, 4096, 8192})
     void singleAndBatchSelectionReuseOnlyEligibleBlocksAndReturnOwnedPayloads(int preferred) throws Exception {
         int page = 4096;
-        int limit = 1024 * 1024;
+        int limit = (1024 + 68) * 1024;
         var reader = mock(WalIoBackend.Handle.class);
         doReturn(preferred).when(reader).preferredReadAlignment();
         try (var backend = new FileChannelWalIoBackend();
@@ -272,6 +311,42 @@ class FileChannelWalIoBackendTest {
             assertEquals(first.payload(), batch.get(1).record().payload());
             assertEquals(second.payload(), batch.get(2).record().payload());
             assertEquals(7, batch.get(0).record().payload().capacity());
+        }
+    }
+
+    @Test
+    void selectionAndReclaimReuseTheLargestAlignedBlockAcrossShortReads() throws Exception {
+        int page = 4096;
+        int limit = (1024 + 68) * 1024;
+        int payload = limit - AlignedWalBlockCodec.HEADER_BYTES - 2 * WalRecordCodec.HEADER_BYTES;
+        var reader = mock(WalIoBackend.Handle.class);
+        doReturn(page).when(reader).preferredReadAlignment();
+        try (var backend = new FileChannelWalIoBackend();
+             var io = backend.create(tempDir.resolve("large-selection"));
+             var coordinator = readCoordinator(io, reader, limit + page)) {
+            var index = new RemoteObjectIndex();
+            var record = coveredData(index, 0, payload);
+            long address = appendForSelection(coordinator, record);
+            appendForSelection(coordinator, WalRecord.truncate(1, 2, 0, 1, 1));
+            List<Integer> positions = new ArrayList<>();
+            doAnswer(call -> {
+                ByteBuffer dst = call.getArgument(0);
+                assertTrue(dst.isDirect());
+                assertEquals(0, dst.alignmentOffset(dst.position(), page));
+                positions.add(dst.position());
+                int originalLimit = dst.limit();
+                dst.limit(Math.min(originalLimit, dst.position() + 1024 * 1024));
+                try {
+                    return io.read(dst, call.getArgument(1));
+                } finally {
+                    dst.limit(originalLimit);
+                }
+            }).when(reader).read(any(), anyLong());
+            var selected = coordinator.read(address);
+            assertEquals(limit, coordinator.reclaim(new RemoteCoverageWalReclaimPolicy(index), limit));
+            assertEquals(List.of(0, 1024 * 1024, 0, 1024 * 1024), positions);
+            assertEquals(record.payload(), selected.record().payload());
+            assertFalse(selected.record().payload().isDirect());
         }
     }
 

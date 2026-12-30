@@ -139,8 +139,7 @@ public final class FileChannelWalIoBackend implements WalIoBackend {
             if (destination.isReadOnly()) throw new IllegalArgumentException("Read-only destination");
             if (!destination.hasRemaining()) return 0;
             if (canTransferDirectly(destination)) {
-                checkAlignment(destination.remaining(), position);
-                return channel.read(destination, position);
+                return transferAligned(destination, position, false);
             }
             ByteBuffer aligned = alignedBuffer(destination.remaining(), position);
             int read = channel.read(aligned, position);
@@ -163,8 +162,7 @@ public final class FileChannelWalIoBackend implements WalIoBackend {
             if (!direct) return channel.write(source, position);
             if (!source.hasRemaining()) return 0;
             if (canTransferDirectly(source)) {
-                checkAlignment(source.remaining(), position);
-                return channel.write(source, position);
+                return transferAligned(source, position, true);
             }
             ByteBuffer aligned = alignedBuffer(source.remaining(), position);
             ByteBuffer copy = source.duplicate();
@@ -176,8 +174,22 @@ public final class FileChannelWalIoBackend implements WalIoBackend {
         }
 
         private boolean canTransferDirectly(ByteBuffer buffer) {
-            return buffer.isDirect() && buffer.remaining() <= PREALLOCATION_CHUNK_BYTES &&
-                buffer.alignmentOffset(buffer.position(), DIRECT_IO_ALIGNMENT) == 0;
+            return buffer.isDirect() && buffer.alignmentOffset(buffer.position(), DIRECT_IO_ALIGNMENT) == 0;
+        }
+
+        private int transferAligned(ByteBuffer buffer, long position, boolean write) throws IOException {
+            // Check the entire request before exposing its first chunk. Let FileChannel advance the
+            // original position by the actual transfer, including short I/O, without a staging copy.
+            checkAlignment(buffer.remaining(), position);
+            if (buffer.remaining() <= PREALLOCATION_CHUNK_BYTES)
+                return write ? channel.write(buffer, position) : channel.read(buffer, position);
+            int limit = buffer.limit();
+            try {
+                buffer.limit(buffer.position() + PREALLOCATION_CHUNK_BYTES);
+                return write ? channel.write(buffer, position) : channel.read(buffer, position);
+            } finally {
+                buffer.limit(limit);
+            }
         }
 
         private ByteBuffer alignedBuffer(int bytes, long position) throws IOException {
