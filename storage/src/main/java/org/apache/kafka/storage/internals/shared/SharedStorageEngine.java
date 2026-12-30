@@ -502,15 +502,19 @@ public final class SharedStorageEngine implements AutoCloseable {
         WalPartitionKey key = walKey(partition);
         StoredReadSelection selected;
         List<ByteBuffer> confirmed;
+        long generation;
         synchronized (walMaintenanceLock) {
             selected = selectStoredBatches(partition, key, startOffset, maxBytes, minOneBatch);
             confirmed = readConfirmedTail(partition, key, startOffset, selected.batches());
+            // This generation advances on both retirement and full cache clears, under the same lock.
+            generation = confirmed != null && confirmed.size() < selected.batches().size()
+                ? localCacheGeneration.get() : 0L;
         }
         if (selected.batches().isEmpty())
             return new BatchReadResult(selected.firstOffset(), List.of(), 0, selected.firstBatchIncomplete());
-        if (confirmed != null)
+        if (confirmed != null && confirmed.size() == selected.batches().size())
             return new BatchReadResult(selected.firstOffset(), confirmed, selected.bytes(), false, confirmed.size() == 1);
-        LocalBatchRead local = readSelectedLocalBatches(partition, key, selected.batches());
+        LocalBatchRead local = readSelectedLocalBatches(partition, key, selected.batches(), confirmed, generation);
         List<ByteBuffer> payloads = local.payloads();
         boolean reusableRemoteBatches = resolveRemoteBatches(partition, selected.batches(), payloads, selected.bytes());
         return new BatchReadResult(selected.firstOffset(), List.copyOf(payloads), selected.bytes(), false,
@@ -549,10 +553,9 @@ public final class SharedStorageEngine implements AutoCloseable {
     }
 
     /**
-     * The selected addresses cannot be reclaimed while we hold walMaintenanceLock. A durable
-     * truncate or replacement can still race this read, so validate every address after the
-     * backend fence. Any gap, remote range or miss leaves the complete selection to the
-     * ordinary mixed reader. Never read from disk or count partial hits on this path.
+     * A complete hit is fenced and counted here. For a partial hit keep only the contiguous
+     * read-only payloads whose partition and full location were checked. The mixed reader
+     * revalidates the selection, retries the first miss and fences all hits together.
      */
     private List<ByteBuffer> readConfirmedTail(SharedPartitionId partition, WalPartitionKey key,
                                                 long startOffset, List<SelectedBatch> selected) throws IOException {
@@ -561,9 +564,9 @@ public final class SharedStorageEngine implements AutoCloseable {
         List<ByteBuffer> payloads = null;
         long next = selected.get(0).firstOffset();
         for (SelectedBatch batch : selected) {
-            if (batch.local() == null || batch.firstOffset() != next) return null;
+            if (batch.local() == null || batch.firstOffset() != next) return payloads;
             WalRecord record = confirmedBatches.get(partition, batch.local());
-            if (record == null) return null;
+            if (record == null) return payloads;
             requireLocalDataIdentity(partition, batch.local(), record);
             if (payloads == null) payloads = new ArrayList<>(selected.size());
             payloads.add(record.payload());
@@ -630,12 +633,14 @@ public final class SharedStorageEngine implements AutoCloseable {
     private record LocalBatchRead(List<ByteBuffer> payloads, boolean reusableSingleBatch) { }
 
     private LocalBatchRead readSelectedLocalBatches(SharedPartitionId partition, WalPartitionKey key,
-                                                     List<SelectedBatch> selected) throws IOException {
+                                                     List<SelectedBatch> selected, List<ByteBuffer> confirmed,
+                                                     long generation) throws IOException {
         List<ByteBuffer> payloads = new ArrayList<>(java.util.Collections.nCopies(selected.size(), null));
         List<WalLocation> locations = new ArrayList<>();
         List<Integer> localIndexes = new ArrayList<>();
         boolean reusableSingleBatch = false;
         synchronized (walMaintenanceLock) {
+            int prefixSize = confirmed != null && generation == localCacheGeneration.get() ? confirmed.size() : 0;
             for (int i = 0; i < selected.size(); i++) {
                 SelectedBatch metadata = selected.get(i);
                 if (metadata.local() == null) continue;
@@ -646,17 +651,22 @@ public final class SharedStorageEngine implements AutoCloseable {
                     if (!current.equals(metadata.local())) {
                         throw new WalCorruptionException("Local batch changed after selection at offset " + metadata.firstOffset());
                     }
-                    locations.add(location.get());
+                    locations.add(current);
                     localIndexes.add(i);
+                } else if (i < prefixSize) {
+                    // Losing even one address invalidates the positional mapping of the prefix.
+                    prefixSize = 0;
                 }
             }
             if (!locations.isEmpty()) {
+                List<WalLocation> pending = prefixSize == 0 ? locations : locations.subList(prefixSize, locations.size());
                 List<WalRecord> records = readCachedBatches(
-                    java.util.Collections.nCopies(locations.size(), partition), locations, key);
-                requireLocalBatchIdentity(partition, locations, records);
+                    java.util.Collections.nCopies(pending.size(), partition), pending, key, prefixSize);
+                requireLocalBatchIdentity(partition, pending, records);
                 for (int i = 0; i < locations.size(); i++) {
                     requireCurrentLocalLocation(key, locations.get(i));
-                    payloads.set(localIndexes.get(i), records.get(i).payload().asReadOnlyBuffer());
+                    payloads.set(localIndexes.get(i), i < prefixSize ? confirmed.get(i) :
+                        records.get(i - prefixSize).payload().asReadOnlyBuffer());
                 }
                 if (selected.size() == 1 && locations.size() == 1) {
                     // Cache entries own exact-sized backing storage independently of their WAL block.
@@ -789,10 +799,16 @@ public final class SharedStorageEngine implements AutoCloseable {
     /** Caller holds walMaintenanceLock. Backend reads remain batched for cache misses. */
     private List<WalRecord> readCachedBatches(List<SharedPartitionId> partitions, List<WalLocation> locations,
                                                WalPartitionKey initialKey) throws IOException {
+        return readCachedBatches(partitions, locations, initialKey, 0);
+    }
+
+    private List<WalRecord> readCachedBatches(List<SharedPartitionId> partitions, List<WalLocation> locations,
+                                               WalPartitionKey initialKey, int confirmedHits) throws IOException {
         List<WalRecord> records = new ArrayList<>(java.util.Collections.nCopies(locations.size(), null));
         List<WalLocation> misses = new ArrayList<>();
         List<Integer> missingIndexes = new ArrayList<>();
-        boolean hasCacheHit = false;
+        boolean hasCacheHit = confirmedHits > 0;
+        if (hasCacheHit) localCacheHits.add(confirmedHits);
         for (int i = 0; i < locations.size(); i++) {
             WalRecord cached = cachedLocalBatch(partitions.get(i), locations.get(i));
             if (cached == null) {

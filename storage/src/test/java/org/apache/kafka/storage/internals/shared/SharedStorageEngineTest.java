@@ -41,7 +41,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.lang.reflect.InvocationTargetException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -61,6 +60,10 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class SharedStorageEngineTest {
     private static final SharedPartitionId PARTITION = new SharedPartitionId(1, 2, 0);
@@ -792,6 +795,84 @@ class SharedStorageEngineTest {
     }
 
     @Test
+    void mixedReadProbesConfirmedPrefixOnceAndRetriesTheFirstMiss() throws Exception {
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("prefix-probes"), 1024 * 1024, 4096));
+        try (var buffers = mockConstruction(ConfirmedBatchBuffer.class);
+             var engine = new SharedStorageEngine(wal, null, 0, 4096)) {
+            var cache = buffers.constructed().get(0);
+            when(cache.enabled()).thenReturn(true);
+            List<WalLocation> locations = new ArrayList<>();
+            for (int i = 0; i < 16; i++) {
+                var bytes = new byte[] {(byte) i};
+                var location = engine.appendData(PARTITION, 3, i, i, ByteBuffer.wrap(bytes)).get(10, TimeUnit.SECONDS);
+                locations.add(location);
+                var record = WalRecord.data(1, 2, 0, 3, i, i, bytes);
+                if (i == 15) {
+                    // An asynchronous publication made the first miss visible before the mixed read.
+                    when(cache.get(PARTITION, location)).thenReturn(null).thenReturn(record);
+                } else {
+                    when(cache.get(PARTITION, location)).thenReturn(record);
+                }
+            }
+            var read = engine.readBatches(PARTITION, 0, 16, false);
+            assertEquals(16, read.batches().size());
+            for (int i = 0; i < locations.size(); i++) {
+                verify(cache, times(i == 15 ? 2 : 1)).get(PARTITION, locations.get(i));
+                assertEquals(i, read.batches().get(i).get());
+                assertTrue(read.batches().get(i).isReadOnly());
+            }
+            assertEquals(16, engine.localCacheHitCount());
+            assertEquals(0, engine.localCacheMissCount());
+            assertEquals(0, wal.reads);
+        }
+    }
+
+    @Test
+    void mixedReadDropsTheEntirePrefixWhenTruncationRemovesOneAddress() throws Exception {
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("prefix-truncate"), 1024 * 1024, 4096));
+        try (var buffers = mockConstruction(ConfirmedBatchBuffer.class);
+             var engine = new SharedStorageEngine(wal, null, 0, 4096)) {
+            var cache = buffers.constructed().get(0);
+            when(cache.enabled()).thenReturn(true);
+            var a = engine.appendData(PARTITION, 3, 100, 109, ByteBuffer.wrap(new byte[]{1})).join();
+            var b = engine.appendData(PARTITION, 3, 110, 119, ByteBuffer.wrap(new byte[]{2})).join();
+            var c = engine.appendData(PARTITION, 3, 120, 129, ByteBuffer.wrap(new byte[]{3})).join();
+            when(cache.get(PARTITION, a)).thenReturn(WalRecord.data(1, 2, 0, 3, 100, 109, new byte[]{1}));
+            when(cache.get(PARTITION, b)).thenReturn(WalRecord.data(1, 2, 0, 3, 110, 119, new byte[]{2}));
+            when(cache.get(PARTITION, c)).thenAnswer(call -> {
+                engine.truncate(PARTITION, 4, 110).get(10, TimeUnit.SECONDS);
+                return null;
+            });
+            // No remote copy exists for the removed tail. Only the surviving address can count as a hit.
+            assertThrows(IOException.class, () -> engine.readBatches(PARTITION, 100, 3, false));
+            verify(cache, times(2)).get(PARTITION, a);
+            verify(cache).get(PARTITION, b);
+            assertEquals(1, engine.localCacheHitCount());
+            assertEquals(0, wal.reads);
+        }
+    }
+
+    @Test
+    void mixedReadFencesRetainedHitsAndRechecksThemAfterColdIo() throws Exception {
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("prefix-fence"), 1024 * 1024, 4096));
+        try (var engine = new SharedStorageEngine(wal, null, 0, 4096)) {
+            engine.appendOwnedBatchGroup(PARTITION, List.of(
+                new SharedStorageEngine.OwnedDataBatch(3, 100, 109, ByteBuffer.wrap(new byte[]{1}))))
+                .get(10, TimeUnit.SECONDS);
+            append(engine, 110, 119, 2);
+            wal.failCachedRead = true;
+            assertThrows(IOException.class, () -> engine.readBatches(PARTITION, 100, 2, false));
+            assertEquals(0, wal.reads);
+            wal.failCachedRead = false;
+            wal.afterNextRead(() -> engine.appendData(PARTITION, 3, 100, 109, ByteBuffer.wrap(new byte[]{3})).join());
+            assertThrows(WalCorruptionException.class, () -> engine.readBatches(PARTITION, 100, 2, false));
+            assertEquals(1, wal.reads);
+            assertEquals(List.of(ByteBuffer.wrap(new byte[]{3}), ByteBuffer.wrap(new byte[]{2})),
+                engine.readBatches(PARTITION, 100, 2, false).batches());
+        }
+    }
+
+    @Test
     void onlyExplicitlyOwnedRingReadsCanReuseColdPayloads() throws Exception {
         try (var backend = new FileChannelWalIoBackend();
              var engine = new SharedStorageEngine(CoordinatedRingWalAdapter.createWithBankedCheckpoints(
@@ -818,20 +899,22 @@ class SharedStorageEngineTest {
 
     @Test
     void selectedLocalBatchCannotBeReplacedAtSameOffsetsEpochAndLength() throws Exception {
-        try (SharedStorageEngine engine = engine("selected-local-replaced")) {
-            append(engine, 100, 109, 1);
-            var select = SharedStorageEngine.class.getDeclaredMethod("selectStoredBatches",
-                SharedPartitionId.class, long.class, int.class, boolean.class);
-            select.setAccessible(true);
-            Object selection = select.invoke(engine, PARTITION, 100L, 1, false);
-            var batches = selection.getClass().getDeclaredMethod("batches");
-            batches.setAccessible(true);
-            List<?> selected = (List<?>) batches.invoke(selection);
-            append(engine, 100, 109, 2);
-            var read = SharedStorageEngine.class.getDeclaredMethod("readSelectedLocalBatches", SharedPartitionId.class, List.class);
-            read.setAccessible(true);
-            var failure = assertThrows(InvocationTargetException.class, () -> read.invoke(engine, PARTITION, selected));
-            assertTrue(failure.getCause() instanceof WalCorruptionException);
+        var wal = new ReadMutationWal(new FileSharedWal(tempDir.resolve("selected-local-replaced"), 1024 * 1024, 4096));
+        try (var buffers = mockConstruction(ConfirmedBatchBuffer.class);
+             var engine = new SharedStorageEngine(wal, null, 0, 4096)) {
+            var cache = buffers.constructed().get(0);
+            when(cache.enabled()).thenReturn(true);
+            var first = engine.appendData(PARTITION, 3, 100, 109, ByteBuffer.wrap(new byte[]{1})).join();
+            var next = engine.appendData(PARTITION, 3, 110, 119, ByteBuffer.wrap(new byte[]{2})).join();
+            when(cache.get(PARTITION, first)).thenReturn(WalRecord.data(1, 2, 0, 3, 100, 109, new byte[]{1}));
+            // Selection has finished. Replace the retained prefix just before entering the mixed reader.
+            when(cache.get(PARTITION, next)).thenAnswer(call -> {
+                append(engine, 100, 109, 3);
+                return null;
+            });
+            assertThrows(WalCorruptionException.class, () -> engine.readBatches(PARTITION, 100, 2, false));
+            assertEquals(0, wal.reads);
+            assertEquals(0, engine.localCacheHitCount());
         }
     }
 
