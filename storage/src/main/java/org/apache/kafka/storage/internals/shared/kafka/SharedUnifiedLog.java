@@ -367,17 +367,19 @@ public final class SharedUnifiedLog extends UnifiedLog {
         PartitionDurableOffsetTracker tracker,
         long generation
     ) {
-        try {
-            long lockStart = System.nanoTime();
-            return withLogLock(() -> {
-                if (pipelineMetrics != null) {
-                    pipelineMetrics.record(WalPipelineMetrics.Stage.LOG_LOCK, System.nanoTime() - lockStart);
-                    pipelineMetrics.increment(WalPipelineMetrics.Event.LEADER_TRACKED);
-                    if (origin == AppendOrigin.CLIENT) pipelineMetrics.increment(WalPipelineMetrics.Event.CLIENT_TRACKED);
-                }
+        // Carry the sample on the lock action itself. Never retain the request in a durability callback.
+        class TrackedAppendAction implements StorageAction<TrackedAppend, IOException> {
+            private final long lockStart = pipelineMetrics == null ? 0L : System.nanoTime();
+            private long waitNanos = -1L;
+            private boolean noReservation;
+            private boolean clientDuplicate;
+
+            @Override
+            public TrackedAppend execute() throws IOException {
+                if (pipelineMetrics != null) waitNanos = Math.max(0L, System.nanoTime() - lockStart);
                 ExperimentalVisibility visibility = experimentalVisibility.get();
                 if (visibility == null) {
-                    LogOffsetMetadata initial = super.logEndOffsetMetadata();
+                    LogOffsetMetadata initial = SharedUnifiedLog.super.logEndOffsetMetadata();
                     if (initial.messageOffset != tracker.confirmedOffset()) {
                         throw new IllegalArgumentException("Tracker does not match the log end offset");
                     }
@@ -387,25 +389,20 @@ public final class SharedUnifiedLog extends UnifiedLog {
                 if (visibility.tracker() != tracker) throw new IllegalStateException("A different tracker owns this log");
                 try (SharedAppendScope scope = SharedAppendScope.open(tracker, partition, generation)) {
                     try {
-                        LogAppendInfo info = super.appendAsLeader(
+                        LogAppendInfo info = SharedUnifiedLog.super.appendAsLeader(
                             records, leaderEpoch, origin, requestLocal, verificationGuard, transactionVersion);
-                        LogOffsetMetadata appended = scope.hasReservation() ? super.logEndOffsetMetadata() : null;
+                        LogOffsetMetadata appended = scope.hasReservation() ? SharedUnifiedLog.super.logEndOffsetMetadata() : null;
                         if (appended == null && pipelineMetrics != null) {
-                            pipelineMetrics.increment(WalPipelineMetrics.Event.NO_RESERVATION);
-                            // UnifiedLog returns the original offsets for a valid duplicate without
-                            // calling the segment. Empty input can also skip the segment.
-                            if (origin == AppendOrigin.CLIENT && info.validBytes() > 0 && info.lastOffset() >= 0L)
-                                pipelineMetrics.increment(WalPipelineMetrics.Event.CLIENT_DUPLICATE);
+                            noReservation = true;
+                            // Empty input can also skip the segment.
+                            clientDuplicate = origin == AppendOrigin.CLIENT && info.validBytes() > 0 && info.lastOffset() >= 0L;
                         }
                         scope.publish();
                         CompletableFuture<Void> confirmation = info.lastOffset() < 0L
                             ? CompletableFuture.completedFuture(null)
                             : tracker.awaitOffset(generation, Math.addExact(info.lastOffset(), 1L));
                         if (appended != null) {
-                            confirmation = confirmation.thenRun(() -> experimentalVisibility.updateAndGet(current ->
-                                current == null || current.tracker() != tracker ||
-                                    current.confirmed().messageOffset >= appended.messageOffset
-                                    ? current : new ExperimentalVisibility(tracker, appended)));
+                            confirmation = confirmation.thenRun(publishVisibility(tracker, appended));
                         }
                         CompletableFuture<Void> reserved = scope.hasReservation() ? scope.walReserved() : confirmation;
                         return new TrackedAppend(info, confirmation, reserved);
@@ -415,10 +412,32 @@ public final class SharedUnifiedLog extends UnifiedLog {
                         throw failure;
                     }
                 }
-            });
+            }
+
+            void recordMetrics() {
+                if (waitNanos < 0L) return;
+                pipelineMetrics.record(WalPipelineMetrics.Stage.LOG_LOCK, waitNanos);
+                pipelineMetrics.increment(WalPipelineMetrics.Event.LEADER_TRACKED);
+                if (origin == AppendOrigin.CLIENT) pipelineMetrics.increment(WalPipelineMetrics.Event.CLIENT_TRACKED);
+                if (noReservation) pipelineMetrics.increment(WalPipelineMetrics.Event.NO_RESERVATION);
+                if (clientDuplicate) pipelineMetrics.increment(WalPipelineMetrics.Event.CLIENT_DUPLICATE);
+            }
+        }
+
+        var action = new TrackedAppendAction();
+        try {
+            return withLogLock(action);
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
+        } finally {
+            action.recordMetrics();
         }
+    }
+
+    private Runnable publishVisibility(PartitionDurableOffsetTracker tracker, LogOffsetMetadata appended) {
+        return () -> experimentalVisibility.updateAndGet(current ->
+            current == null || current.tracker() != tracker || current.confirmed().messageOffset >= appended.messageOffset
+                ? current : new ExperimentalVisibility(tracker, appended));
     }
 
     @Override

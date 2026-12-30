@@ -284,6 +284,12 @@ class SharedUnifiedLogTrackedAppendTest {
                 assertThrows(WalCapacityExceededException.class, () -> log.submitAsLeader(
                     MemoryRecords.withRecords(0L, Compression.NONE, 3, new SimpleRecord(2L, new byte[24])),
                     3, AppendOrigin.CLIENT, RequestLocal.noCaching(), VerificationGuard.SENTINEL, (short) 0));
+                var counts = new java.util.HashMap<String, Long>();
+                engine.walPipelineMetrics().forEachGauge((name, value) -> counts.put(name, value.getAsLong()));
+                assertEquals(2L, counts.get("WalTrackedLogLockWaitCount").longValue());
+                assertEquals(2L, counts.get("WalTrackedLeaderAppendCount").longValue());
+                assertEquals(2L, counts.get("WalTrackedClientAppendCount").longValue());
+                assertEquals(0L, counts.get("WalTrackedWithoutReservationCount").longValue());
                 assertFalse(first.confirmed().isDone(), "rejected admission must not fence an accepted append");
                 backend.forceRelease.countDown();
                 assertEquals(0L, first.confirmed().get(10, TimeUnit.SECONDS).firstOffset());
@@ -861,6 +867,12 @@ class SharedUnifiedLogTrackedAppendTest {
                 assertEquals(0L, log.logEndOffset());
                 assertFalse(first.confirmed().isDone());
                 assertFalse(duplicate.confirmed().isDone());
+                var counts = new java.util.HashMap<String, Long>();
+                engine.walPipelineMetrics().forEachGauge((name, value) -> counts.put(name, value.getAsLong()));
+                assertEquals(2L, counts.get("WalTrackedLogLockWaitCount").longValue());
+                assertEquals(2L, counts.get("WalTrackedClientAppendCount").longValue());
+                assertEquals(1L, counts.get("WalTrackedWithoutReservationCount").longValue());
+                assertEquals(1L, counts.get("WalTrackedClientDuplicateCount").longValue());
                 backend.forceRelease.countDown();
                 if (failingForce == 0) {
                     first.confirmed().get(10, TimeUnit.SECONDS);

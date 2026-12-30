@@ -18,6 +18,7 @@ package org.apache.kafka.storage.internals.shared.kafka;
 
 import org.apache.kafka.common.compress.Compression;
 import org.apache.kafka.common.record.internal.MemoryRecords;
+import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.record.internal.SimpleRecord;
 
 import org.junit.jupiter.api.Test;
@@ -49,6 +50,33 @@ class KafkaRecordBatchAdapterTest {
         assertEquals(original.sizeInBytes(), batch.sizeInBytes());
         assertEquals(original.buffer(), owned.bytes());
         assertThrows(UnsupportedOperationException.class, serialized::clear);
+    }
+
+    @Test
+    void compressedBatchOwnsExactlyTheReadOnlyDirectSlice() {
+        var records = MemoryRecords.withRecords(7L, Compression.gzip().build(), 3,
+            new SimpleRecord(10L, new byte[] {1}), new SimpleRecord(11L, new byte[] {2}));
+        var source = ByteBuffer.allocateDirect(records.sizeInBytes() + 17);
+        source.position(9).put(records.buffer()).flip().position(9);
+        var request = source.slice().asReadOnlyBuffer();
+        var batch = KafkaRecordBatchAdapter.serializeBatches(MemoryRecords.readableRecords(request)).get(0);
+        source.clear().put(new byte[source.capacity()]);
+        assertEquals(0, request.position());
+        assertEquals(records.buffer(), batch.bytes());
+        assertEquals(7L, batch.firstOffset());
+        assertEquals(8L, batch.lastOffset());
+        assertEquals(3, batch.leaderEpoch());
+        assertEquals(11L, batch.maxTimestamp());
+    }
+
+    @Test
+    void legacyBatchRetainsItsOriginalWireBytes() {
+        var records = MemoryRecords.withRecords(RecordBatch.MAGIC_VALUE_V1, 4L, Compression.NONE,
+            new SimpleRecord(10L, new byte[] {1, 2}));
+        var serialized = KafkaRecordBatchAdapter.serializeBatches(records);
+        assertEquals(1, serialized.size());
+        assertEquals(records.buffer(), serialized.get(0).bytes());
+        assertEquals(4L, serialized.get(0).firstOffset());
     }
 
     @Test

@@ -16,6 +16,7 @@
  */
 package org.apache.kafka.storage.internals.shared.kafka;
 
+import org.apache.kafka.common.record.internal.DefaultRecordBatch;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.record.internal.MutableRecordBatch;
 import org.apache.kafka.common.utils.ByteBufferOutputStream;
@@ -53,9 +54,14 @@ public final class KafkaRecordBatchAdapter {
     private static SerializedBatch serializeBatch(MutableRecordBatch batch) {
         // The request buffer may be reused immediately after admission, before the WAL write.
         int size = batch.sizeInBytes();
-        ByteBufferOutputStream output = new ByteBufferOutputStream(ByteBuffer.allocate(size));
-        batch.writeTo(output);
-        ByteBuffer serialized = output.buffer();
+        ByteBuffer serialized = ByteBuffer.allocate(size);
+        if (batch instanceof DefaultRecordBatch current) {
+            current.writeTo(serialized);
+        } else {
+            ByteBufferOutputStream output = new ByteBufferOutputStream(serialized);
+            batch.writeTo(output);
+            serialized = output.buffer();
+        }
         serialized.flip();
         if (serialized.remaining() != size) {
             throw new IllegalStateException(
