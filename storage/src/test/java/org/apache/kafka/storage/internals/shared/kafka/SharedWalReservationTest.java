@@ -48,10 +48,74 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SharedWalReservationTest {
     private static final SharedPartitionId PARTITION = new SharedPartitionId(1, 2, 0);
+
+    @Test
+    void durableOnlyAppendUsesTheBatchPathEvenWhenEarlyReservationIsSupported() throws Exception {
+        SharedWal wal = mock(SharedWal.class);
+        when(wal.supportsEarlyReservation()).thenReturn(true);
+        var durable = new CompletableFuture<List<WalAppendResult>>();
+        when(wal.appendBatch(anyList())).thenReturn(durable);
+        try (var storage = new SharedStorageEngine(wal)) {
+            var batch = new SharedStorageEngine.OwnedDataBatch(1, 0, 0, ByteBuffer.wrap(new byte[] {1}));
+            var result = storage.appendOwnedBatchGroup(PARTITION, List.of(batch));
+            verify(wal).appendBatch(anyList());
+            verify(wal, never()).submitBatch(anyList());
+            assertFalse(result.isDone());
+            IOException failure = new IOException("WAL write failed");
+            durable.completeExceptionally(failure);
+            assertSame(failure, assertThrows(CompletionException.class, result::join).getCause());
+        }
+    }
+
+    @Test
+    void scopeReusesPrivateSuccessButPreservesAnEarlierObserver() {
+        var tracker = new PartitionDurableOffsetTracker(1, 0, Runnable::run, 4, 4096);
+        var admitted = CompletableFuture.<Void>completedFuture(null);
+        try (var scope = SharedAppendScope.open(tracker, PARTITION, 1)) {
+            scope.bindWalReservation(admitted);
+            assertSame(admitted, scope.walReserved());
+        }
+        try (var scope = SharedAppendScope.open(tracker, PARTITION, 1)) {
+            var observer = scope.walReserved();
+            scope.bindWalReservation(admitted);
+            assertSame(observer, scope.walReserved());
+            assertTrue(observer.isDone());
+            observer.join();
+        }
+    }
+
+    @Test
+    void cancellingObserversCannotCancelTheWalOrPublishKafkaState() throws Exception {
+        var admission = new CompletableFuture<Void>();
+        var durable = new CompletableFuture<List<WalAppendResult>>();
+        SharedWal wal = mock(SharedWal.class);
+        when(wal.supportsEarlyReservation()).thenReturn(true);
+        when(wal.submitBatch(anyList())).thenReturn(new SharedWal.AppendSubmission(admission, durable));
+        var tracker = new PartitionDurableOffsetTracker(1, 0, Runnable::run, 4, 4096);
+        try (var storage = new SharedStorageEngine(wal);
+             var scope = SharedAppendScope.open(tracker, PARTITION, 1)) {
+            var batch = new SharedStorageEngine.OwnedDataBatch(1, 0, 0, ByteBuffer.wrap(new byte[] {1}));
+            var result = storage.submitOwnedBatchGroup(PARTITION, List.of(batch));
+            scope.bindWalReservation(result.reserved());
+            assertTrue(scope.walReserved().cancel(false));
+            assertFalse(result.reserved().isDone());
+            assertTrue(result.reserved().cancel(false));
+            assertFalse(admission.isDone());
+            assertTrue(admission.complete(null));
+            assertFalse(durable.isDone());
+            assertFalse(scope.published().isDone());
+            IOException failure = new IOException("publication failed");
+            scope.fail(failure);
+            assertSame(failure, assertThrows(CompletionException.class, scope.published()::join).getCause());
+            durable.completeExceptionally(failure);
+        }
+    }
 
     @Test
     void immediateReservationAvoidsDependentStages() throws Exception {

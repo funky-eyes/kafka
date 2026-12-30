@@ -37,12 +37,16 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.CRC32C;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -200,6 +204,153 @@ class FileChannelWalIoBackendTest {
                 }
                 assertFalse(reads.get(2).isDirect());
                 assertEquals(expected, checkpoint.current().head());
+            }
+        }
+    }
+
+    private static RingBlockCommitCoordinator readCoordinator(WalIoBackend.Handle io, WalIoBackend.Handle reader,
+                                                               int capacity) throws IOException {
+        int page = 4096;
+        long start = CoordinatedRingWalAdapter.BANKED_METADATA_BYTES;
+        io.preallocate(start + capacity);
+        var checkpoint = BlockRingCheckpoint.initialize(io, page, capacity, 7, 8);
+        var allocator = new BlockRingAllocator(capacity, page);
+        var writer = new ParallelRingBlockWriter(io, allocator, start, capacity, page, 7, 8, 1, 8);
+        return new RingBlockCommitCoordinator(allocator, checkpoint, writer, reader, start,
+            new BlockRingRecovery.Scan(List.of(), -1), page, capacity, 7, 8);
+    }
+
+    private static long appendForSelection(RingBlockCommitCoordinator coordinator, WalRecord data) throws Exception {
+        return coordinator.appendGroups(List.of(List.of(data))).get(10, TimeUnit.SECONDS).get(0).get(0).offset();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 4096, 8192})
+    void singleAndBatchSelectionReuseOnlyEligibleBlocksAndReturnOwnedPayloads(int preferred) throws Exception {
+        int page = 4096;
+        int limit = 1024 * 1024;
+        var reader = mock(WalIoBackend.Handle.class);
+        doReturn(preferred).when(reader).preferredReadAlignment();
+        try (var backend = new FileChannelWalIoBackend();
+             var io = backend.create(tempDir.resolve("selection"));
+             var coordinator = readCoordinator(io, reader, limit + 5 * page)) {
+            var index = new RemoteObjectIndex();
+            var first = coveredData(index, 0, page);
+            var second = coveredData(index, 1, 7);
+            long a = appendForSelection(coordinator, first);
+            long b = appendForSelection(coordinator, second);
+            long large = appendForSelection(coordinator, coveredData(index, 2, limit));
+            List<ByteBuffer> reads = new ArrayList<>();
+            doAnswer(call -> {
+                ByteBuffer dst = call.getArgument(0);
+                if (dst.position() == 0) reads.add(dst);
+                int originalLimit = dst.limit();
+                dst.limit(Math.min(originalLimit, dst.position() + page));
+                try {
+                    return io.read(dst, call.getArgument(1));
+                } finally {
+                    dst.limit(originalLimit);
+                }
+            }).when(reader).read(any(), anyLong());
+
+            var single = coordinator.read(a);
+            var batch = coordinator.readBatch(List.of(b, a, b));
+            assertEquals(limit, coordinator.read(large).record().payload().remaining());
+            assertEquals(4, reads.size());
+            for (int i = 0; i < 3; i++) assertEquals(preferred == page, reads.get(i).isDirect());
+            if (preferred == page) {
+                assertSame(reads.get(0), reads.get(1));
+                assertSame(reads.get(0), reads.get(2));
+                assertEquals(0, reads.get(0).alignmentOffset(0, page));
+                assertEquals(limit, reads.get(0).capacity());
+            }
+            assertFalse(reads.get(3).isDirect());
+            for (ByteBuffer buffer : reads) buffer.clear().put(new byte[Math.min(2 * page, buffer.capacity())]);
+            assertEquals(first.payload(), single.record().payload());
+            assertFalse(single.record().payload().isDirect());
+            assertEquals(second.payload(), batch.get(0).record().payload());
+            assertEquals(first.payload(), batch.get(1).record().payload());
+            assertEquals(second.payload(), batch.get(2).record().payload());
+            assertEquals(7, batch.get(0).record().payload().capacity());
+        }
+    }
+
+    @Test
+    void shortReadCorruptionAndMissReturnTheSlotAndReleaseThePin() throws Exception {
+        int page = 4096;
+        var reader = mock(WalIoBackend.Handle.class);
+        doReturn(page).when(reader).preferredReadAlignment();
+        try (var backend = new FileChannelWalIoBackend();
+             var io = backend.create(tempDir.resolve("selection-failure"));
+             var coordinator = readCoordinator(io, reader, 4 * page)) {
+            var index = new RemoteObjectIndex();
+            var data = coveredData(index, 0, 7);
+            long offset = appendForSelection(coordinator, data);
+            appendForSelection(coordinator, WalRecord.truncate(1, 2, 0, 1, 1));
+            List<ByteBuffer> reads = new ArrayList<>();
+            doAnswer(call -> {
+                ByteBuffer dst = call.getArgument(0);
+                reads.add(dst);
+                if (reads.size() == 1) return 0;
+                int read = io.read(dst, call.getArgument(1));
+                if (reads.size() == 2) {
+                    int position = AlignedWalBlockCodec.HEADER_BYTES + WalRecordCodec.HEADER_BYTES;
+                    dst.put(position, (byte) (dst.get(position) ^ 1));
+                }
+                return read;
+            }).when(reader).read(any(), anyLong());
+            assertThrows(IOException.class, () -> coordinator.read(offset));
+            assertThrows(WalCorruptionException.class, () -> coordinator.readBatch(List.of(offset)));
+            assertThrows(IOException.class, () -> coordinator.readBatch(List.of(offset + 1)));
+            assertEquals(data.payload(), coordinator.read(offset).record().payload());
+            assertEquals(4, reads.size());
+            assertTrue(reads.get(0).isDirect());
+            for (ByteBuffer buffer : reads) assertSame(reads.get(0), buffer);
+            assertEquals(page, coordinator.reclaim(new RemoteCoverageWalReclaimPolicy(index), page));
+            assertNotSame(reads.get(0), reads.get(4));
+        }
+    }
+
+    @Test
+    void aThirdConcurrentSelectionFallsBackWithoutWaitingForTheDirectBuffers() throws Exception {
+        int page = 4096;
+        var reader = mock(WalIoBackend.Handle.class);
+        doReturn(page).when(reader).preferredReadAlignment();
+        try (var backend = new FileChannelWalIoBackend();
+             var io = backend.create(tempDir.resolve("selection-concurrent"));
+             var coordinator = readCoordinator(io, reader, 4 * page)) {
+            var data = coveredData(new RemoteObjectIndex(), 0, 7);
+            long offset = appendForSelection(coordinator, data);
+            var entered = new CountDownLatch(2);
+            var release = new CountDownLatch(1);
+            var reads = new CopyOnWriteArrayList<ByteBuffer>();
+            doAnswer(call -> {
+                ByteBuffer dst = call.getArgument(0);
+                reads.add(dst);
+                if (dst.isDirect()) {
+                    entered.countDown();
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("timed out waiting to read");
+                }
+                return io.read(dst, call.getArgument(1));
+            }).when(reader).read(any(), anyLong());
+            var pool = Executors.newFixedThreadPool(3);
+            try {
+                var first = pool.submit(() -> coordinator.read(offset));
+                var second = pool.submit(() -> coordinator.readBatch(List.of(offset)));
+                assertTrue(entered.await(10, TimeUnit.SECONDS));
+                assertNotSame(reads.get(0), reads.get(1));
+                var third = pool.submit(() -> coordinator.read(offset));
+                assertEquals(data.payload(), third.get(5, TimeUnit.SECONDS).record().payload());
+                assertFalse(reads.get(2).isDirect());
+                release.countDown();
+                assertEquals(data.payload(), first.get(10, TimeUnit.SECONDS).record().payload());
+                assertEquals(data.payload(), second.get(10, TimeUnit.SECONDS).get(0).record().payload());
+                assertEquals(data.payload(), coordinator.read(offset).record().payload());
+                assertTrue(reads.get(3) == reads.get(0) || reads.get(3) == reads.get(1));
+            } finally {
+                release.countDown();
+                pool.shutdownNow();
+                assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
             }
         }
     }

@@ -243,7 +243,7 @@ public final class SharedStorageEngine implements AutoCloseable {
         SharedPartitionId partition,
         List<OwnedDataBatch> batches
     ) {
-        return submitOwnedBatchGroup(partition, batches).durable();
+        return appendOwnedBatchGroup(partition, batches, null);
     }
 
     public record OwnedBatchSubmission(CompletableFuture<Void> reserved, CompletableFuture<List<WalLocation>> durable) { }
@@ -252,11 +252,41 @@ public final class SharedStorageEngine implements AutoCloseable {
         SharedPartitionId partition,
         List<OwnedDataBatch> batches
     ) {
+        GroupAdmission admission = new GroupAdmission();
+        var durable = appendOwnedBatchGroup(partition, batches, admission);
+        return new OwnedBatchSubmission(admission.reserved, durable);
+    }
+
+    // trackDurableWrite invokes its supplier inline. Only this request thread sets the admission result.
+    private static final class GroupAdmission {
+        private CompletableFuture<Void> reserved;
+
+        private void bind(SharedWal wal, CompletableFuture<Void> source) {
+            if (source.isDone() && !source.isCompletedExceptionally()) {
+                // The ring hands off a fresh, settled signal. Other backends may share theirs across requests.
+                reserved = wal instanceof CoordinatedRingWalAdapter ? source : CompletableFuture.completedFuture(null);
+            } else {
+                CompletableFuture<Void> target = new CompletableFuture<>();
+                reserved = target;
+                source.whenComplete((ignored, failure) -> {
+                    if (failure == null) target.complete(null);
+                    else target.completeExceptionally(failure);
+                });
+            }
+        }
+    }
+
+    private CompletableFuture<List<WalLocation>> appendOwnedBatchGroup(
+        SharedPartitionId partition,
+        List<OwnedDataBatch> batches,
+        GroupAdmission admission
+    ) {
         Objects.requireNonNull(partition, "partition");
         Objects.requireNonNull(batches, "batches");
         if (batches.isEmpty()) {
             IllegalArgumentException error = new IllegalArgumentException("batches must not be empty");
-            return new OwnedBatchSubmission(CompletableFuture.failedFuture(error), CompletableFuture.failedFuture(error));
+            if (admission != null) admission.reserved = CompletableFuture.failedFuture(error);
+            return CompletableFuture.failedFuture(error);
         }
 
         boolean cacheEnabled = localCacheLimit > CACHE_ENTRY_OVERHEAD || confirmedBatches.enabled();
@@ -279,8 +309,8 @@ public final class SharedStorageEngine implements AutoCloseable {
                 if (batch.firstOffset() <= priorLastOffset) {
                     IllegalArgumentException error = new IllegalArgumentException(
                         "Kafka batch group offsets overlap or move backwards");
-                    return new OwnedBatchSubmission(
-                        CompletableFuture.failedFuture(error), CompletableFuture.failedFuture(error));
+                    if (admission != null) admission.reserved = CompletableFuture.failedFuture(error);
+                    return CompletableFuture.failedFuture(error);
                 }
                 priorLastOffset = batch.lastOffset();
                 if (cacheEnabled) exactHeapStorage[records.size()] = batch.exactHeapStorage;
@@ -294,26 +324,18 @@ public final class SharedStorageEngine implements AutoCloseable {
         // Capture on the appending thread. Completion may execute on a different thread
         // and a partition can change roles while its write is pending.
         boolean follower = confirmedBatches.enabled() && WalAppendContext.isFollower();
-        CompletableFuture<Void> reserved = new CompletableFuture<>();
         WalPartitionKey key = walKey(partition);
-        CompletableFuture<List<WalLocation>> durable = walIndex.trackDurableWrite(key, () -> {
-            SharedWal.AppendSubmission submission;
-            if (wal.supportsEarlyReservation()) {
-                submission = wal.submitBatch(immutableRecords);
+        return walIndex.trackDurableWrite(key, () -> {
+            CompletableFuture<List<WalAppendResult>> durable;
+            if (admission != null && wal.supportsEarlyReservation()) {
+                SharedWal.AppendSubmission submission = wal.submitBatch(immutableRecords);
+                admission.bind(wal, submission.reserved());
+                durable = submission.durable();
             } else {
-                CompletableFuture<List<WalAppendResult>> completion = wal.appendBatch(immutableRecords);
-                submission = new SharedWal.AppendSubmission(completion.thenApply(ignored -> null), completion);
+                durable = wal.appendBatch(immutableRecords);
+                if (admission != null) admission.reserved = durable.thenApply(ignored -> null);
             }
-            CompletableFuture<Void> admission = submission.reserved();
-            if (admission.isDone() && !admission.isCompletedExceptionally()) {
-                reserved.complete(null);
-            } else {
-                admission.whenComplete((ignored, failure) -> {
-                    if (failure == null) reserved.complete(null);
-                    else reserved.completeExceptionally(failure);
-                });
-            }
-            return submission.durable().thenApply(results -> {
+            return durable.thenApply(results -> {
                 List<WalLocation> published = walIndex.applyDataGroup(immutableRecords, List.copyOf(results));
                 liveWalDurability.dataGroupCompleted(partition, published);
                 if (cacheEnabled) {
@@ -330,7 +352,6 @@ public final class SharedStorageEngine implements AutoCloseable {
                 return published;
             });
         });
-        return new OwnedBatchSubmission(reserved, durable);
     }
 
     private void cacheConfirmedBatch(SharedPartitionId partition, WalLocation location, WalRecord record,

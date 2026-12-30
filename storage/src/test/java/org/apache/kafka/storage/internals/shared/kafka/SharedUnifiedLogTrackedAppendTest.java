@@ -54,6 +54,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -550,6 +551,65 @@ class SharedUnifiedLogTrackedAppendTest {
                 executor.shutdownNow();
                 stats.close();
             }
+        }
+    }
+
+    @Test
+    void concurrentLeaderAppendsShareOneTrackerWithinEachRole() throws Exception {
+        var backend = new TrackedWalTestBackend(false, 0);
+        Uuid topicId = Uuid.randomUuid();
+        var partition = new SharedPartitionId(topicId.getMostSignificantBits(), topicId.getLeastSignificantBits(), 0);
+        MockTime time = new MockTime();
+        BrokerTopicStats stats = new BrokerTopicStats(false);
+        var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(tempDir.resolve("concurrent-wal"), backend,
+            65536L, 4096, 0L, 8, 8192L);
+        try (SharedStorageEngine engine = new SharedStorageEngine(wal)) {
+            var context = new UnifiedLogCreationContext(tempDir.resolve("concurrent-0").toFile(),
+                new LogConfig(new Properties()), 0L, 0L, time.scheduler, stats, time, 3600000,
+                new ProducerStateManagerConfig(3600000, false), 600000, new LogDirFailureChannel(10), true,
+                Optional.of(topicId), new ConcurrentHashMap<>(), false, LogOffsetsListener.NO_OP_OFFSETS_LISTENER);
+            SharedUnifiedLog log = (SharedUnifiedLog) new SharedUnifiedLogFactory(engine).create(context);
+            log.enableExperimentalAsyncAppend(partition, 8, 8192L);
+            var executor = Executors.newFixedThreadPool(2);
+            try {
+                long next = 0;
+                for (int epoch : List.of(3, 4)) {
+                    for (int pass = 0; pass < 2; pass++) {
+                        var ready = new CountDownLatch(2);
+                        var start = new CountDownLatch(1);
+                        var submissions = new ArrayList<Future<SharedUnifiedLog.SubmittedAppend>>();
+                        for (int i = 0; i < 2; i++) {
+                            submissions.add(executor.submit(() -> {
+                                var records = MemoryRecords.withRecords(0L, Compression.NONE, epoch,
+                                    new SimpleRecord(1L, new byte[24]));
+                                ready.countDown();
+                                assertTrue(start.await(10, TimeUnit.SECONDS));
+                                return log.submitAsLeader(records, epoch, AppendOrigin.CLIENT, RequestLocal.noCaching(),
+                                    VerificationGuard.SENTINEL, (short) 0);
+                            }));
+                        }
+                        assertTrue(ready.await(10, TimeUnit.SECONDS));
+                        start.countDown();
+                        List<Long> offsets = new ArrayList<>();
+                        for (var submission : submissions) {
+                            var append = submission.get(10, TimeUnit.SECONDS);
+                            long offset = append.admitted().get(10, TimeUnit.SECONDS).firstOffset();
+                            assertEquals(offset, append.confirmed().get(10, TimeUnit.SECONDS).firstOffset());
+                            offsets.add(offset);
+                        }
+                        assertEquals(List.of(next, next + 1), offsets.stream().sorted().toList());
+                        next += 2;
+                        assertEquals(next, log.logEndOffset());
+                    }
+                    log.prepareForRoleChange();
+                }
+            } finally {
+                executor.shutdownNow();
+                executor.awaitTermination(10, TimeUnit.SECONDS);
+                log.close();
+            }
+        } finally {
+            stats.close();
         }
     }
 

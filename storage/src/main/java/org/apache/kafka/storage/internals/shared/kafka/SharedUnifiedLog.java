@@ -72,7 +72,7 @@ public final class SharedUnifiedLog extends UnifiedLog {
                                              Runnable recordNonBlockingRequest, Runnable recordEarlyAckAdmission) { }
     private volatile ExperimentalAsyncSettings experimentalAsyncSettings;
     private final Object experimentalTrackerLock = new Object();
-    private PartitionDurableOffsetTracker experimentalOwnedTracker;
+    private volatile PartitionDurableOffsetTracker experimentalOwnedTracker;
     private WalPipelineMetrics pipelineMetrics;
 
     // The factory installs one recorder per storage engine before publishing this log.
@@ -149,13 +149,17 @@ public final class SharedUnifiedLog extends UnifiedLog {
         TrackedAppend append;
         remoteRecoveryFence.readLock().lock();
         try {
-            PartitionDurableOffsetTracker tracker;
-            synchronized (experimentalTrackerLock) {
-                if (experimentalOwnedTracker == null) {
-                    experimentalOwnedTracker = new PartitionDurableOffsetTracker(1L, super.logEndOffset(),
-                        Runnable::run, settings.maxGroups(), settings.maxBytes());
+            // The recovery read lock keeps the installed tracker alive until this append has been published.
+            PartitionDurableOffsetTracker tracker = experimentalOwnedTracker;
+            if (tracker == null) {
+                synchronized (experimentalTrackerLock) {
+                    tracker = experimentalOwnedTracker;
+                    if (tracker == null) {
+                        tracker = new PartitionDurableOffsetTracker(1L, super.logEndOffset(),
+                            Runnable::run, settings.maxGroups(), settings.maxBytes());
+                        experimentalOwnedTracker = tracker;
+                    }
                 }
-                tracker = experimentalOwnedTracker;
             }
             append = appendTrackedUnderRecoveryFence(records, leaderEpoch, origin, requestLocal, verificationGuard,
                 transactionVersion, settings.partition(), tracker, 1L);

@@ -32,12 +32,31 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Experimental block-level coordinator for the opt-in SharedWal implementation. */
 final class RingBlockCommitCoordinator implements AutoCloseable {
     private static final int MAX_RECLAIM_BLOCKS = 64;
-    private static final int MAX_RECLAIM_READ_BYTES = 1024 * 1024;
+    private static final int MAX_REUSABLE_READ_BYTES = 1024 * 1024;
+
+    private static final class ReadBuffer implements AutoCloseable {
+        private final AtomicBoolean busy = new AtomicBoolean();
+        private ByteBuffer bytes;
+
+        private ByteBuffer prepare(int capacity, int alignment, int length) {
+            if (bytes == null) {
+                bytes = ByteBuffer.allocateDirect(capacity + alignment - 1).alignedSlice(alignment);
+            }
+            return bytes.clear().limit(length);
+        }
+
+        @Override
+        public void close() {
+            busy.set(false);
+        }
+    }
+
     private static final class Pending {
         final BlockRingAllocator.Address address;
         final long lastId;
@@ -114,9 +133,10 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
     private boolean scheduled;
     private boolean rebasing;
     private boolean reclaiming;
-    // Only one reclaim runs at a time. Its remote coverage checks consume all borrowed
-    // slices before the next block is read. Readers and external policies never borrow.
-    private ByteBuffer reclaimReadBuffer;
+    // Remote coverage checks are serialized. Their buffer is never lent to readers or external policies.
+    private final ReadBuffer reclaimReadBuffer = new ReadBuffer();
+    // At most two concurrent selections per WAL reuse direct memory. Never wait for a slot while pinned.
+    private final ReadBuffer[] selectionBuffers = {new ReadBuffer(), new ReadBuffer()};
     private boolean headCheckpointQueued;
     // A negative coverage result is only a hint to defer another disk read.
     // Actual reclamation always rereads and validates the complete block.
@@ -417,8 +437,8 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
             pin = allocator.pin(block.address());
             activeReads++;
         }
-        try (pin) {
-            var decoded = readBorrowedBlock(block.address());
+        try (pin; ReadBuffer buffer = borrowReadBuffer(block.address())) {
+            var decoded = readBorrowedBlock(block.address(), buffer);
             for (var group : decoded.groups())
                 for (var entry : group.records()) {
                     if (entry.walOffset() == offset) return copySelectedEntry(entry);
@@ -459,8 +479,8 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                 pin = allocator.pin(selected.address());
                 activeReads++;
             }
-            try (pin) {
-                var decoded = readBorrowedBlock(block.getKey().address());
+            try (pin; ReadBuffer buffer = borrowReadBuffer(block.getKey().address())) {
+                var decoded = readBorrowedBlock(block.getKey().address(), buffer);
                 int matched = 0;
                 for (var group : decoded.groups()) {
                     for (var entry : group.records()) {
@@ -485,13 +505,28 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
 
     private AlignedWalBlockCodec.DecodedBlock readBlock(BlockRingAllocator.Address address)
             throws IOException {
-        return AlignedWalBlockCodec.decode(readBlockBytes(address), address.blockStart(), high, low, alignment);
+        return AlignedWalBlockCodec.decode(readBlockBytes(address, null), address.blockStart(), high, low, alignment);
     }
 
-    private AlignedWalBlockCodec.DecodedBlock readBorrowedBlock(BlockRingAllocator.Address address)
+    private boolean canReuseReadBuffer(BlockRingAllocator.Address address) {
+        return alignment == 4096 && reader.preferredReadAlignment() == alignment &&
+            address.end() - address.blockStart() <= Math.min(maxBlock, MAX_REUSABLE_READ_BYTES);
+    }
+
+    private ReadBuffer borrowReadBuffer(BlockRingAllocator.Address address) {
+        if (canReuseReadBuffer(address)) {
+            for (ReadBuffer buffer : selectionBuffers) {
+                if (buffer.busy.compareAndSet(false, true)) return buffer;
+            }
+        }
+        return null;
+    }
+
+    // Only copySelectedEntry may carry DATA out of the buffer's try-with-resources scope.
+    private AlignedWalBlockCodec.DecodedBlock readBorrowedBlock(BlockRingAllocator.Address address, ReadBuffer buffer)
             throws IOException {
         return AlignedWalBlockCodec.decodeForReadSelection(
-            readBlockBytes(address), address.blockStart(), high, low, alignment);
+            readBlockBytes(address, buffer), address.blockStart(), high, low, alignment);
     }
 
     private static AlignedWalBlockCodec.Entry copySelectedEntry(AlignedWalBlockCodec.Entry entry) {
@@ -502,23 +537,10 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         return new AlignedWalBlockCodec.Entry(owned, entry.walOffset(), entry.length());
     }
 
-    private ByteBuffer readBlockBytes(BlockRingAllocator.Address address) throws IOException {
-        return readBlockBytes(address, false);
-    }
-
-    private ByteBuffer readBlockBytes(BlockRingAllocator.Address address, boolean remoteReclaim) throws IOException {
+    private ByteBuffer readBlockBytes(BlockRingAllocator.Address address, ReadBuffer buffer) throws IOException {
         int length = Math.toIntExact(address.end() - address.blockStart());
-        ByteBuffer data;
-        if (remoteReclaim && alignment == 4096 && reader.preferredReadAlignment() == alignment &&
-                length <= Math.min(maxBlock, MAX_RECLAIM_READ_BYTES)) {
-            if (reclaimReadBuffer == null) {
-                int capacity = Math.min(maxBlock, MAX_RECLAIM_READ_BYTES);
-                reclaimReadBuffer = ByteBuffer.allocateDirect(capacity + alignment - 1).alignedSlice(alignment);
-            }
-            data = reclaimReadBuffer.clear().limit(length);
-        } else {
-            data = ByteBuffer.allocate(length);
-        }
+        ByteBuffer data = buffer == null ? ByteBuffer.allocate(length) :
+            buffer.prepare(Math.min(maxBlock, MAX_REUSABLE_READ_BYTES), alignment, length);
         long offset = Math.addExact(dataStart, address.physical());
         while (data.hasRemaining()) {
             int read = reader.read(data, offset + data.position());
@@ -641,8 +663,10 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
         for (Committed block : candidates) {
             if (policy instanceof RemoteCoverageWalReclaimPolicy remote && reclaimBlocker != null &&
                 reclaimBlocker.block() == block && !remote.matches(reclaimBlocker.identity())) break;
-            ByteBuffer blockBytes = readBlockBytes(block.address(), policy instanceof RemoteCoverageWalReclaimPolicy);
-            var decoded = policy instanceof RemoteCoverageWalReclaimPolicy
+            boolean remoteCoverage = policy instanceof RemoteCoverageWalReclaimPolicy;
+            ByteBuffer blockBytes = readBlockBytes(block.address(),
+                remoteCoverage && canReuseReadBuffer(block.address()) ? reclaimReadBuffer : null);
+            var decoded = remoteCoverage
                 ? AlignedWalBlockCodec.decodeForRemoteReclaim(blockBytes, block.address().blockStart(), high, low, alignment)
                 : AlignedWalBlockCodec.decode(blockBytes, block.address().blockStart(), high, low, alignment);
             boolean covered = true;
@@ -861,6 +885,8 @@ final class RingBlockCommitCoordinator implements AutoCloseable {
                     interrupted = true;
                 }
             }
+            for (ReadBuffer buffer : selectionBuffers) buffer.bytes = null;
+            reclaimReadBuffer.bytes = null;
         }
         IOException error = null;
         try {

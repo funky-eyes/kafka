@@ -22,15 +22,22 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.Condition;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 class CoordinatedRingWalAdapterTest {
     private static final int BLOCK_BYTES = 4096;
@@ -74,6 +81,28 @@ class CoordinatedRingWalAdapterTest {
     }
 
     @Test
+    void assemblerUsesTheRemainingNanosecondsOnEachWakeup() throws Exception {
+        Condition changed = mock(Condition.class);
+        long start = Long.MAX_VALUE - 100;
+        assertTrue(CoordinatedRingWalAdapter.awaitLinger(changed, 1_000_000, start, start + 100_000, false));
+        assertTrue(CoordinatedRingWalAdapter.awaitLinger(changed, 1_000_000, start, start + 100_000, true));
+        assertTrue(CoordinatedRingWalAdapter.awaitLinger(changed, 1_000_000, start, start + 240_000, true));
+        assertFalse(CoordinatedRingWalAdapter.awaitLinger(changed, 1_000_000, start, start + 250_000, true));
+        verify(changed).awaitNanos(900_000L);
+        verify(changed).awaitNanos(150_000L);
+        verify(changed).awaitNanos(10_000L);
+        verifyNoMoreInteractions(changed);
+    }
+
+    @Test
+    void interruptedLingerPropagatesToTheAssembler() throws Exception {
+        Condition changed = mock(Condition.class);
+        when(changed.awaitNanos(100L)).thenThrow(new InterruptedException());
+        assertThrows(InterruptedException.class, () ->
+            CoordinatedRingWalAdapter.awaitLinger(changed, 100, 0, 0, true));
+    }
+
+    @Test
     void synchronousFollowerShortensAnExistingBlockWithoutPassingEarlierWrites() throws Exception {
         try (var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("follower"),
                  new FileChannelWalIoBackend(), 2L * BLOCK_BYTES, BLOCK_BYTES, LINGER_NANOS, 8, 2L * BLOCK_BYTES)) {
@@ -107,6 +136,52 @@ class CoordinatedRingWalAdapterTest {
             assertEquals(300 + 3 * WalRecordCodec.HEADER_BYTES, written);
             assertEquals(new WalBlockStats(1, 2, written, 2), wal.blockStats());
         }
+    }
+
+    @Test
+    void durableOnlyAndTrackedAppendsShareCapacityAndRetryAfterRelease() throws Exception {
+        int byteLimit = 4 * WalRecordCodec.HEADER_BYTES + 2;
+        try (var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("shared-queue"),
+                 new FileChannelWalIoBackend(), 4L * BLOCK_BYTES, BLOCK_BYTES, LINGER_NANOS, 2, byteLimit)) {
+            var first = wal.appendBatch(List.of(WalRecord.data(1, 2, 0, 1, 0, 0, new byte[1])));
+            var larger = List.of(WalRecord.data(1, 2, 1, 1, 0, 0, new byte[2]));
+            var rejected = wal.submitBatch(larger);
+            var error = assertThrows(ExecutionException.class, () -> rejected.reserved().get(1, TimeUnit.SECONDS));
+            assertInstanceOf(WalCapacityExceededException.class, error.getCause());
+            assertTrue(rejected.durable().isCompletedExceptionally());
+            var denied = wal.appendBatch(larger);
+            assertInstanceOf(WalCapacityExceededException.class,
+                assertThrows(ExecutionException.class, () -> denied.get(1, TimeUnit.SECONDS)).getCause());
+            assertFalse(first.isDone());
+
+            var second = wal.submitBatch(List.of(WalRecord.data(1, 2, 0, 1, 1, 1, new byte[1])));
+            second.reserved().get(1, TimeUnit.SECONDS);
+            assertTrue(first.get(5, TimeUnit.SECONDS).get(0).offset() <
+                second.durable().get(5, TimeUnit.SECONDS).get(0).offset());
+            try (var ignored = WalAppendContext.follower()) {
+                wal.appendBatch(larger).get(5, TimeUnit.SECONDS);
+            }
+            assertEquals(3, wal.blockStats().groups());
+        }
+    }
+
+    @Test
+    void admissionTimingCountsEachLockAcquisitionIncludingRejections() throws Exception {
+        var wal = CoordinatedRingWalAdapter.createWithBankedCheckpoints(dir.resolve("count"),
+            new FileChannelWalIoBackend(), 2L * BLOCK_BYTES, BLOCK_BYTES, LINGER_NANOS, 4,
+            2 * WalRecordCodec.HEADER_BYTES + 1);
+        var records = List.of(WalRecord.data(1, 2, 0, 1, 0, 0, new byte[1]));
+        try (wal) {
+            assertTrue(wal.appendBatch(List.of()).isCompletedExceptionally()); // Invalid before taking the lock.
+            wal.submitBatch(records).reserved().get(1, TimeUnit.SECONDS);
+            assertTrue(wal.appendBatch(records).isCompletedExceptionally()); // Queue full.
+        }
+        assertTrue(wal.submitBatch(records).reserved().isCompletedExceptionally()); // Closed.
+        var gauges = new HashMap<String, Long>();
+        wal.pipelineMetrics().forEachGauge((name, value) -> gauges.put(name, value.getAsLong()));
+        assertEquals(3L, gauges.get("WalAdmissionLockWaitCount").longValue());
+        assertEquals(1L, gauges.get("WalGroupAdmittedCount").longValue());
+        assertEquals(3L, gauges.get("WalGroupRejectedCount").longValue());
     }
 
     @Test

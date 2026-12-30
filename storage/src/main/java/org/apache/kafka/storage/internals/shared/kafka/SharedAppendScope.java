@@ -30,7 +30,7 @@ final class SharedAppendScope implements AutoCloseable {
     private boolean consumed;
     private boolean reserved;
     private final CompletableFuture<Void> published = new CompletableFuture<>();
-    private final CompletableFuture<Void> walReserved = new CompletableFuture<>();
+    private CompletableFuture<Void> walReserved;
 
     private SharedAppendScope(PartitionDurableOffsetTracker tracker, SharedPartitionId partition, long generation) {
         this.tracker = tracker;
@@ -77,16 +77,20 @@ final class SharedAppendScope implements AutoCloseable {
 
     void bindWalReservation(CompletableFuture<Void> reservation) {
         if (reservation.isDone() && !reservation.isCompletedExceptionally()) {
-            walReserved.complete(null);
+            // The segment transfers its private, already successful signal. Preserve any earlier observer.
+            if (walReserved == null) walReserved = reservation;
+            else walReserved.complete(null);
             return;
         }
+        CompletableFuture<Void> target = walReserved();
         reservation.whenComplete((ignored, failure) -> {
-            if (failure == null) walReserved.complete(null);
-            else walReserved.completeExceptionally(failure);
+            if (failure == null) target.complete(null);
+            else target.completeExceptionally(failure);
         });
     }
 
     CompletableFuture<Void> walReserved() {
+        if (walReserved == null) walReserved = new CompletableFuture<>();
         return walReserved;
     }
 
@@ -96,7 +100,7 @@ final class SharedAppendScope implements AutoCloseable {
 
     void fail(Throwable error) {
         published.completeExceptionally(error);
-        walReserved.completeExceptionally(error);
+        walReserved().completeExceptionally(error);
     }
 
     PartitionDurableOffsetTracker tracker() {
@@ -117,7 +121,7 @@ final class SharedAppendScope implements AutoCloseable {
             IllegalStateException failure = new IllegalStateException("tracked append exited before Kafka state publication");
             tracker.fence(failure);
             published.completeExceptionally(failure);
-            walReserved.completeExceptionally(failure);
+            walReserved().completeExceptionally(failure);
         }
     }
 }
